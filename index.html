@@ -107,9 +107,15 @@ main{flex:1;display:flex;overflow:hidden;gap:12px;padding:12px}
 .total-line{font-size:12px;color:#8b93bb;margin:8px 0 4px;text-align:right}
 .total-line.warn{color:#e74c3c}
 
+/* 拖拽排序样式 */
 .order-item{display:flex;align-items:center;gap:8px;
-  background:rgba(45,52,82,.7);border-radius:8px;padding:6px 10px;margin-bottom:6px}
-.order-item .ord-name{flex:1;font-size:13px;color:#c9cfe8}
+  background:rgba(45,52,82,.7);border-radius:8px;padding:8px 10px;margin-bottom:6px;
+  border: 1px solid transparent; transition: .2s}
+.order-item.dragging{opacity: 0.5; border-color: #6d5cff}
+.order-item.drag-over{border-top: 2px solid #6d5cff}
+.order-item .ord-name{flex:1;font-size:13px;color:#c9cfe8;user-select:none}
+.drag-handle{cursor:grab;color:#8b93bb;font-size:20px;padding:0 10px;user-select:none}
+.drag-handle:active{cursor:grabbing}
 .order-item button{padding:2px 9px;font-size:12px}
 .order-empty{font-size:12px;color:#6b7290;text-align:center;padding:8px}
 
@@ -180,27 +186,15 @@ input[type=text]:focus{border-color:#6d5cff}
 </div>
 
 <script>
-/* ============================================================
-   全局
-   ============================================================ */
 const $  = s => document.querySelector(s);
 const now = () => Date.now();
-const uid = () => Math.random().toString(36).slice(2,10);
-
-let peer = null;
-let isHost = false;
-let room = null;           // 房主权威状态
-let localRoom = null;      // 玩家本地副本
-let myId = null;
-let myName = '';
-let myRoomId = '';
-let hostConn = null;
-let clientConns = new Map();   // playerId -> conn
-let clockOffset = 0;
-let connected = false;
+let peer = null, isHost = false, room = null, localRoom = null;
+let myId = null, myName = '', myRoomId = '', hostConn = null;
+let clientConns = new Map(), clockOffset = 0, connected = false;
 let voiceOn = true;
 const spoken = new Set();
 let lastLeft = '', lastRight = '', lastCenter = '';
+let draggedIdx = null;
 
 const ROLE_DEF = {
   seer:     { name:'预言家', camp:'good', god:true,  night:'night_seer'   },
@@ -217,127 +211,80 @@ const NIGHT_NAME = { night_wolves:'狼人', night_seer:'预言家', night_witch:
 
 const defaultRoleCounts = () => ({ seer:1, witch:1, guard:1, idiot:1, villager:2, wolf:2, wolfking:1 });
 const defaultNightOrder = () => ['night_wolves','night_seer','night_witch','night_guard'];
+const defaultSettings = () => ({
+  speechTime: 60, lastWordsTime: 120, sheriffSpeechTime: 60,
+  wolfTime: 30, seerTime: 30, witchTime: 30, guardTime: 30,
+  maxPlayers: 9, roleCounts: defaultRoleCounts(), nightOrder: defaultNightOrder()
+});
 
-/* ============================================================
-   网络：房主端
-   ============================================================ */
-function sanitize(s){
-  return String(s).replace(/[^a-zA-Z0-9]/g,'').toLowerCase().slice(0,16);
-}
+function sanitize(s){ return String(s).replace(/[^a-zA-Z0-9]/g,'').toLowerCase().slice(0,16); }
 
-function resetLogin(){
-  $('#btnEnter').disabled = false;
-  $('#btnEnter').textContent = '进 入 房 间';
-}
-
-function showGame(){
-  $('#login').classList.add('hidden');
-  $('#game').classList.remove('hidden');
-}
-
+/* ================= 网络连接 ================= */
 function enterRoom(){
   const name = $('#inName').value.trim();
   const rid  = $('#inRoom').value.trim();
   if (!name) return alert('请输入名称');
   if (!rid)  return alert('请输入房间号');
   const clean = sanitize(rid);
-  if (clean.length < 2) return alert('房间号至少 2 位字母或数字');
+  if (clean.length < 2) return alert('房间号至少 2 位');
 
-  myName = name;
-  myRoomId = clean;
-
+  myName = name; myRoomId = clean;
   $('#btnEnter').disabled = true;
   $('#btnEnter').textContent = '连接中…';
-
   tryHost(clean, name);
 }
 
 function tryHost(roomId, name){
   const hostPeerId = 'wolfroom-' + roomId;
   let localPeer;
-  try {
-    localPeer = new Peer(hostPeerId, { debug:0 });
-  } catch(e){
-    resetLogin();
-    return alert('PeerJS 初始化失败');
-  }
+  try { localPeer = new Peer(hostPeerId, { debug:0 }); }
+  catch(e){ resetLogin(); return alert('PeerJS 初始化失败'); }
   peer = localPeer;
 
   const timeout = setTimeout(() => {
-    if (!connected){
-      try { localPeer.destroy(); } catch(e){}
-      if (peer === localPeer) peer = null;
-      resetLogin();
-      alert('连接超时，请重试');
-    }
+    if (!connected){ try{localPeer.destroy();}catch(e){} if(peer===localPeer)peer=null; resetLogin(); alert('连接超时'); }
   }, 12000);
 
   localPeer.on('open', () => {
-    clearTimeout(timeout);
-    isHost = true;
-    myId = 'host';
-    connected = true;
-    initHostRoom(roomId, name);
-    startHostLoop();
-    showGame();
+    clearTimeout(timeout); isHost = true; myId = 'host'; connected = true;
+    initHostRoom(roomId, name); startHostLoop(); showGame();
   });
 
-  localPeer.on('connection', conn => {
-    handleIncoming(conn);
-  });
+  localPeer.on('connection', handleIncoming);
 
   localPeer.on('error', err => {
     clearTimeout(timeout);
     if (err.type === 'unavailable-id'){
-      // 房间已存在 -> 作为玩家加入
-      try { localPeer.destroy(); } catch(e){}
-      if (peer === localPeer) peer = null;
+      try{localPeer.destroy();}catch(e){} if(peer===localPeer)peer=null;
       tryGuest(roomId, name);
     } else {
-      try { localPeer.destroy(); } catch(e){}
-      if (peer === localPeer) peer = null;
-      resetLogin();
-      alert('连接失败：' + err.type);
+      try{localPeer.destroy();}catch(e){} if(peer===localPeer)peer=null;
+      resetLogin(); alert('连接失败：' + err.type);
     }
   });
 }
 
-/* ============================================================
-   网络：玩家端
-   ============================================================ */
 function tryGuest(roomId, name){
   const localPeer = new Peer({ debug:0 });
   peer = localPeer;
-
   const timeout = setTimeout(() => {
-    if (!connected){
-      try { localPeer.destroy(); } catch(e){}
-      if (peer === localPeer) peer = null;
-      resetLogin();
-      alert('房间不存在或连接超时');
-    }
+    if (!connected){ try{localPeer.destroy();}catch(e){} if(peer===localPeer)peer=null; resetLogin(); alert('房间不存在或超时'); }
   }, 12000);
 
   localPeer.on('open', (id) => {
     myId = id;
-    const hostPeerId = 'wolfroom-' + roomId;
-    hostConn = localPeer.connect(hostPeerId, { reliable:true });
+    hostConn = localPeer.connect('wolfroom-' + roomId, { reliable:true });
 
     hostConn.on('open', () => {
-      clearTimeout(timeout);
-      connected = true;
-      isHost = false;
+      clearTimeout(timeout); connected = true; isHost = false;
       hostConn.send({ type:'join', name, playerId: id });
-      startClientLoop();
-      showGame();
+      startClientLoop(); showGame();
     });
 
     hostConn.on('data', data => {
       if (data.type === 'state'){
         localRoom = data.room;
-        if (typeof data.serverNow === 'number'){
-          clockOffset = data.serverNow - now();
-        }
+        if (typeof data.serverNow === 'number') clockOffset = data.serverNow - now();
         renderGame();
       } else if (data.type === 'error'){
         alert(data.msg || '出错了');
@@ -346,112 +293,56 @@ function tryGuest(roomId, name){
     });
 
     hostConn.on('close', () => {
-      if (connected){
-        connected = false;
-        $('#netStatus').innerHTML = '<span class="dot"></span>已断开';
-        $('#netStatus').classList.add('bad');
-        alert('与房主的连接已断开，请刷新重试');
-      }
-    });
-
-    hostConn.on('error', () => {
-      if (!connected){
-        clearTimeout(timeout);
-        resetLogin();
-        alert('无法连接房主');
-      }
+      if (connected){ connected = false; $('#netStatus').innerHTML = '<span class="dot"></span>已断开'; $('#netStatus').classList.add('bad'); alert('与房主断开连接'); }
     });
   });
-
-  localPeer.on('error', err => {
-    clearTimeout(timeout);
-    if (!connected){
-      try { localPeer.destroy(); } catch(e){}
-      if (peer === localPeer) peer = null;
-      resetLogin();
-      alert('连接错误：' + err.type);
-    }
-  });
+  localPeer.on('error', () => { clearTimeout(timeout); if(!connected){ resetLogin(); alert('连接错误'); } });
 }
 
-/* ============================================================
-   房主：房间初始化与消息处理
-   ============================================================ */
+function resetLogin(){ $('#btnEnter').disabled=false; $('#btnEnter').textContent='进 入 房 间'; }
+function showGame(){ $('#login').classList.add('hidden'); $('#game').classList.remove('hidden'); }
+
+/* ================= 房主逻辑 ================= */
 function initHostRoom(roomId, hostName){
   room = {
-    id: roomId,
-    hostId: 'host',
-    createdAt: now(),
-    players: [{
-      id: 'host', name: hostName, role: null,
-      alive: true, isSheriff: false
-    }],
-    stage: 'lobby',
-    settings: {
-      actionTime: 30, speechTime: 60, lastWordsTime: 120,
-      maxPlayers: 9,
-      roleCounts: defaultRoleCounts(),
-      nightOrder: defaultNightOrder()
-    },
-    game: null
+    id: roomId, hostId: 'host', createdAt: now(),
+    players: [{ id: 'host', name: hostName, role: null, alive: true, isSheriff: false }],
+    stage: 'lobby', settings: defaultSettings(), game: null
   };
-  renderGame();
-  broadcastState();
+  renderGame(); broadcastState();
 }
 
 function handleIncoming(conn){
   conn.on('data', data => {
     if (!room) return;
-    if (data.type === 'join'){
-      handleJoin(conn, data);
-    } else if (data.type === 'action'){
-      handleAction(conn, data.action);
-    }
+    if (data.type === 'join') handleJoin(conn, data);
+    else if (data.type === 'action') handleAction(conn, data.action);
   });
   conn.on('close', () => handleLeave(conn));
-  conn.on('error', () => {});
 }
 
 function handleJoin(conn, data){
-  if (room.stage !== 'lobby'){
-    conn.send({ type:'error', msg:'游戏已开始，无法加入', fatal:true });
-    setTimeout(() => { try { conn.close(); } catch(e){} }, 300);
+  if (room.stage !== 'lobby' || now() - room.createdAt > 5*60*1000 || room.players.length >= room.settings.maxPlayers){
+    conn.send({ type:'error', msg:'无法加入', fatal:true });
+    setTimeout(() => { try{conn.close();}catch(e){} }, 300);
     return;
   }
-  if (now() - room.createdAt > 5 * 60 * 1000){
-    conn.send({ type:'error', msg:'房间已超过 5 分钟有效期', fatal:true });
-    setTimeout(() => { try { conn.close(); } catch(e){} }, 300);
-    return;
-  }
-  if (room.players.length >= room.settings.maxPlayers){
-    conn.send({ type:'error', msg:'房间已满', fatal:true });
-    setTimeout(() => { try { conn.close(); } catch(e){} }, 300);
-    return;
-  }
-
   const playerId = conn.peer;
-  if (room.players.some(p => p.id === playerId)){
-    clientConns.set(playerId, conn);
-    broadcastState();
-    return;
+  if (!room.players.some(p => p.id === playerId)){
+    room.players.push({ id: playerId, name: data.name, role: null, alive: true, isSheriff: false });
   }
-  room.players.push({
-    id: playerId, name: data.name, role: null,
-    alive: true, isSheriff: false
-  });
   clientConns.set(playerId, conn);
   broadcastState();
 }
 
 function handleLeave(conn){
-  const playerId = conn.peer;
-  clientConns.delete(playerId);
+  clientConns.delete(conn.peer);
   if (!room) return;
   if (room.stage === 'lobby'){
-    room.players = room.players.filter(p => p.id !== playerId);
+    room.players = room.players.filter(p => p.id !== conn.peer);
   } else {
-    const p = room.players.find(p => p.id === playerId);
-    if (p && p.alive){ p.alive = false; }
+    const p = room.players.find(p => p.id === conn.peer);
+    if (p && p.alive) p.alive = false;
   }
   broadcastState();
 }
@@ -459,14 +350,9 @@ function handleLeave(conn){
 function broadcastState(){
   if (!isHost || !room) return;
   const msg = { type:'state', room, serverNow: now() };
-  clientConns.forEach(conn => {
-    try { conn.send(msg); } catch(e){}
-  });
+  clientConns.forEach(conn => { try{conn.send(msg);}catch(e){} });
 }
 
-/* ============================================================
-   房主：动作路由
-   ============================================================ */
 function handleAction(conn, action){
   const playerId = conn.peer;
   const p = room.players.find(x => x.id === playerId);
@@ -477,22 +363,17 @@ function handleAction(conn, action){
     case 'pickRole': {
       if (room.stage !== 'lobby' || !p) break;
       const r = action.role;
-      if (!ROLE_DEF[r]) break;
       const limit = room.settings.roleCounts[r] || 0;
       if (limit <= 0) break;
-      const used = room.players.filter(x => x.id !== p.id && x.role === r).length;
-      if (used >= limit) break;
+      if (room.players.filter(x => x.id !== p.id && x.role === r).length >= limit) break;
       p.role = r;
       break;
     }
     case 'updateSettings': {
       if (!isRoomHost || room.stage !== 'lobby') break;
       const s = action.settings || {};
-      if (typeof s.actionTime === 'number')    room.settings.actionTime    = clamp(s.actionTime, 30, 600);
-      if (typeof s.speechTime === 'number')    room.settings.speechTime    = clamp(s.speechTime, 30, 600);
-      if (typeof s.lastWordsTime === 'number') room.settings.lastWordsTime = clamp(s.lastWordsTime, 30, 600);
-      if (typeof s.maxPlayers === 'number'){
-        room.settings.maxPlayers = clamp(s.maxPlayers, Math.max(room.players.length, 3), 18);
+      for (const k in s){
+        if (typeof s[k] === 'number') room.settings[k] = clamp(s[k], k==='maxPlayers'?3:30, k==='maxPlayers'?18:600);
       }
       break;
     }
@@ -500,7 +381,6 @@ function handleAction(conn, action){
       if (!isRoomHost || room.stage !== 'lobby') break;
       const rc = action.roleCounts || {};
       for (const r in rc){
-        if (!ROLE_DEF[r]) continue;
         room.settings.roleCounts[r] = clamp(rc[r], 0, 18);
       }
       ROLE_LIST.forEach(r => {
@@ -512,16 +392,12 @@ function handleAction(conn, action){
     }
     case 'updateNightOrder': {
       if (!isRoomHost || room.stage !== 'lobby') break;
-      const order = action.order;
-      if (!Array.isArray(order)) break;
-      const valid = order.filter(s => NIGHT_STEPS.includes(s));
-      room.settings.nightOrder = valid.filter((s,i) => valid.indexOf(s) === i);
+      room.settings.nightOrder = action.order;
       break;
     }
     case 'startGame': {
       if (!isRoomHost || room.stage !== 'lobby') break;
-      if (room.players.length < 3) break;
-      if (!room.players.every(x => x.role)) break;
+      if (room.players.length < 3 || !room.players.every(x => x.role)) break;
       const wolfN = room.players.filter(x => ROLE_DEF[x.role] && ROLE_DEF[x.role].camp === 'wolf').length;
       const goodN = room.players.filter(x => ROLE_DEF[x.role] && ROLE_DEF[x.role].camp === 'good').length;
       if (wolfN < 1 || goodN < 1) break;
@@ -530,178 +406,70 @@ function handleAction(conn, action){
     }
     case 'backLobby': {
       if (!isRoomHost) break;
-      room.stage = 'lobby';
-      room.game = null;
+      room.stage = 'lobby'; room.game = null;
       room.players.forEach(x => { x.alive = true; x.isSheriff = false; x.role = null; });
       spoken.clear();
       break;
     }
-    case 'wolfKill': {
-      if (!g || g.step !== 'night_wolves') break;
-      if (!p || !p.alive || ROLE_DEF[p.role]?.camp !== 'wolf') break;
-      g.wolfVotes[p.id] = action.target;
-      break;
-    }
-    case 'seerCheck': {
-      if (!g || g.step !== 'night_seer') break;
-      if (!p || !p.alive || p.role !== 'seer' || g.seerDone) break;
-      g.seerChecks = g.seerChecks || {};
-      const t = pById(room, action.target);
-      if (!t) break;
-      g.seerChecks[p.id] = { target: t.id, isWolf: ROLE_DEF[t.role]?.camp === 'wolf' };
-      g.seerDone = true;
-      break;
-    }
-    case 'witchAction': {
-      if (!g || g.step !== 'night_witch') break;
-      if (!p || !p.alive || p.role !== 'witch' || g.witchDone) break;
-      const { heal, poison } = action;
-      if (heal && !g.witchHealUsed) g.witchHeal = true;
-      if (poison && !g.witchPoisonUsed) g.witchPoison = poison;
-      g.witchDone = true;
-      break;
-    }
-    case 'guardAction': {
-      if (!g || g.step !== 'night_guard') break;
-      if (!p || !p.alive || p.role !== 'guard' || g.guardDone) break;
-      g.guardTarget = action.target;
-      g.guardDone = true;
-      break;
-    }
-    case 'signup': {
-      if (!g || g.step !== 'sheriff_signup') break;
-      if (!p || !p.alive) break;
-      if (action.value && !g.candidates.includes(p.id)) g.candidates.push(p.id);
-      break;
-    }
-    case 'withdraw': {
-      if (!g || g.step !== 'sheriff_withdraw') break;
-      if (!g.candidates.includes(p.id)) break;
-      if (!g.withdrawn.includes(p.id)) g.withdrawn.push(p.id);
-      break;
-    }
-    case 'sheriffVote': {
-      if (!g || g.step !== 'sheriff_vote') break;
-      if (!p || !p.alive || g.candidates.includes(p.id)) break;
-      g.sheriffVotes[p.id] = action.target;
-      break;
-    }
-    case 'endSpeech': {
-      if (!g || g.step !== 'speech') break;
-      if (g.speakList[g.speakIdx] === p.id) advanceStep(room);
-      break;
-    }
-    case 'dayVote': {
-      if (!g || g.step !== 'day_vote') break;
-      if (!p || !p.alive) break;
-      g.dayVotes[p.id] = action.target;
-      break;
-    }
-    case 'sheriffOrder': {
-      if (!g || g.step !== 'sheriff_order') break;
-      if (g.sheriff !== p.id) break;
-      g.orderMode = action.mode;
-      g.orderChosen = true;
-      break;
-    }
-    case 'wolfKingShoot': {
-      if (!g || g.step !== 'wolfking_shoot') break;
-      if (g.hunterId !== p.id) break;
-      g.hunterShot = action.target || null;
-      g.hunterDone = true;
-      break;
-    }
+    case 'wolfKill': if(g&&g.step==='night_wolves'&&p&&p.alive&&ROLE_DEF[p.role]?.camp==='wolf') g.wolfVotes[p.id]=action.target; break;
+    case 'seerCheck': if(g&&g.step==='night_seer'&&p&&p.alive&&p.role==='seer'&&!g.seerDone){ g.seerChecks[p.id]={target:action.target,isWolf:ROLE_DEF[pById(room,action.target).role]?.camp==='wolf'}; g.seerDone=true; } break;
+    case 'witchAction': if(g&&g.step==='night_witch'&&p&&p.alive&&p.role==='witch'&&!g.witchDone){ if(action.heal&&!g.witchHealUsed)g.witchHeal=true; if(action.poison&&!g.witchPoisonUsed)g.witchPoison=action.poison; g.witchDone=true; } break;
+    case 'guardAction': if(g&&g.step==='night_guard'&&p&&p.alive&&p.role==='guard'&&!g.guardDone){ g.guardTarget=action.target; g.guardDone=true; } break;
+    case 'signup': if(g&&g.step==='sheriff_signup'&&p&&p.alive&&action.value&&!g.candidates.includes(p.id)) g.candidates.push(p.id); break;
+    case 'withdraw': if(g&&g.step==='sheriff_withdraw'&&g.candidates.includes(p.id)&&!g.withdrawn.includes(p.id)) g.withdrawn.push(p.id); break;
+    case 'sheriffVote': if(g&&g.step==='sheriff_vote'&&p&&p.alive&&!g.candidates.includes(p.id)) g.sheriffVotes[p.id]=action.target; break;
+    case 'endSpeech': if(g&&g.step==='speech'&&g.speakList[g.speakIdx]===p.id) advanceStep(room); break;
+    case 'dayVote': if(g&&g.step==='day_vote'&&p&&p.alive) g.dayVotes[p.id]=action.target; break;
+    case 'sheriffOrder': if(g&&g.step==='sheriff_order'&&g.sheriff===p.id){ g.orderMode=action.mode; g.orderChosen=true; } break;
+    case 'wolfKingShoot': if(g&&g.step==='wolfking_shoot'&&g.hunterId===p.id){ g.hunterShot=action.target||null; g.hunterDone=true; } break;
   }
   broadcastState();
 }
 
-/* 辅助 */
+/* ================= 游戏引擎 ================= */
 const clamp = (v,a,b) => Math.max(a, Math.min(b, v));
 const pById = (r,id) => r.players.find(p => p.id === id);
 const pNum  = (r,id) => { const i = r.players.findIndex(p => p.id === id); return i < 0 ? '?' : i + 1; };
-function aliveRole(r, step){
-  return r.players.filter(p => p.alive && p.role && ROLE_DEF[p.role] && ROLE_DEF[p.role].night === step);
-}
-function aliveWolves(r){
-  return r.players.filter(p => p.alive && p.role && ROLE_DEF[p.role] && ROLE_DEF[p.role].camp === 'wolf');
-}
-function aliveGods(r){
-  return r.players.filter(p => p.alive && p.role && ROLE_DEF[p.role] && ROLE_DEF[p.role].camp === 'good' && ROLE_DEF[p.role].god);
-}
-function aliveVills(r){
-  return r.players.filter(p => p.alive && p.role && ROLE_DEF[p.role] && ROLE_DEF[p.role].camp === 'good' && !ROLE_DEF[p.role].god);
-}
-function killPlayer(r, p, by){
-  if (!p || !p.alive) return;
-  p.alive = false;
-  p.deathBy = by;
-  if (p.isSheriff){
-    p.isSheriff = false;
-    if (r.game) r.game.sheriff = null;
-  }
-}
+function aliveRole(r, step){ return r.players.filter(p => p.alive && p.role && ROLE_DEF[p.role] && ROLE_DEF[p.role].night === step); }
+function aliveWolves(r){ return r.players.filter(p => p.alive && p.role && ROLE_DEF[p.role] && ROLE_DEF[p.role].camp === 'wolf'); }
+function aliveGods(r){ return r.players.filter(p => p.alive && p.role && ROLE_DEF[p.role] && ROLE_DEF[p.role].camp === 'good' && ROLE_DEF[p.role].god); }
+function aliveVills(r){ return r.players.filter(p => p.alive && p.role && ROLE_DEF[p.role] && ROLE_DEF[p.role].camp === 'good' && !ROLE_DEF[p.role].god); }
+function killPlayer(r, p, by){ if(!p||!p.alive)return; p.alive=false; p.deathBy=by; if(p.isSheriff){p.isSheriff=false; if(r.game)r.game.sheriff=null;} }
 
-/* ============================================================
-   游戏引擎（纯内存）
-   ============================================================ */
 function startGame(r){
   r.stage = 'playing';
   r.players.forEach(p => { p.alive = true; p.isSheriff = false; });
-
   r.game = {
-    night:1, phase:'night', step:'night_wolves', stepSeq:0,
-    deadline:0, duration:0, announce:'',
+    night:1, phase:'night', step:'night_wolves', stepSeq:0, deadline:0, duration:0, announce:'',
     afterTransition:null, afterTransitionFrom:null, afterLastWords:null,
-
-    wolfVotes:{}, seerChecks:{}, seerDone:false,
-    witchHeal:false, witchHealUsed:false, witchPoison:null, witchPoisonUsed:false, witchDone:false,
-    guardTarget:null, guardDone:false,
-
-    lastDeaths:[], lastNightDeaths:[],
-
-    candidates:[], withdrawn:[], sheriffVotes:{}, sheriff:null,
-
-    speakList:[], speakIdx:0, speakKind:'day',
-
-    dayVotes:{}, orderMode:null, orderChosen:false,
-
-    hunterId:null, hunterShot:null, hunterDone:false, wolfKingUsed:false,
-
-    winner:null, log:[]
+    wolfVotes:{}, seerChecks:{}, seerDone:false, witchHeal:false, witchHealUsed:false, witchPoison:null, witchPoisonUsed:false, witchDone:false, guardTarget:null, guardDone:false,
+    lastDeaths:[], lastNightDeaths:[], candidates:[], withdrawn:[], sheriffVotes:{}, sheriff:null,
+    speakList:[], speakIdx:0, speakKind:'day', dayVotes:{}, orderMode:null, orderChosen:false,
+    hunterId:null, hunterShot:null, hunterDone:false, wolfKingUsed:false, winner:null, log:[]
   };
-
   logMsg(r, '游戏开始，第 1 夜降临…');
   startNightFromBeginning(r);
 }
-
-function logMsg(r, text){
-  if (!r.game) return;
-  r.game.log.push(text);
-  if (r.game.log.length > 60) r.game.log.shift();
-}
+function logMsg(r, text){ if(!r.game)return; r.game.log.push(text); if(r.game.log.length>60)r.game.log.shift(); }
 
 function setStep(r, step, sec, announce){
-  const g = r.game;
-  g.step = step; g.stepSeq++;
-  g.duration = sec * 1000;
-  g.deadline = sec ? now() + sec * 1000 : 0;
-  g.announce = announce || '';
+  const g = r.game; g.step = step; g.stepSeq++;
+  g.duration = sec * 1000; g.deadline = sec ? now() + sec * 1000 : 0; g.announce = announce || '';
 }
 function transition(r, announce, sec, next){
-  const g = r.game;
-  g.step = 'transition'; g.stepSeq++;
-  g.duration = sec * 1000;
-  g.deadline = now() + sec * 1000;
-  g.announce = announce || '';
-  g.afterTransition = next;
+  const g = r.game; g.step = 'transition'; g.stepSeq++;
+  g.duration = sec * 1000; g.deadline = now() + sec * 1000; g.announce = announce || ''; g.afterTransition = next;
 }
 function startNightStep(r, step){
-  const g = r.game;
-  g.step = step; g.stepSeq++;
-  g.duration = r.settings.actionTime * 1000;
-  g.deadline = now() + g.duration;
-  g.announce = NIGHT_NAME[step] + '请睁眼';
-  g.afterTransition = null;
+  const g = r.game; g.step = step; g.stepSeq++;
+  let dur = 30;
+  if(step==='night_wolves') dur = r.settings.wolfTime;
+  if(step==='night_seer')   dur = r.settings.seerTime;
+  if(step==='night_witch')  dur = r.settings.witchTime;
+  if(step==='night_guard')  dur = r.settings.guardTime;
+  
+  g.duration = dur * 1000; g.deadline = now() + g.duration;
+  g.announce = NIGHT_NAME[step] + '请睁眼'; g.afterTransition = null;
   if (step === 'night_wolves') g.wolfVotes = {};
   if (step === 'night_seer')   g.seerDone = false;
   if (step === 'night_witch')  g.witchDone = false;
@@ -709,41 +477,26 @@ function startNightStep(r, step){
 }
 function startNightFromBeginning(r){
   const order = r.settings.nightOrder || defaultNightOrder();
-  for (const s of order){
-    if (aliveRole(r, s).length > 0){ startNightStep(r, s); return; }
-  }
+  for (const s of order){ if (aliveRole(r, s).length > 0){ startNightStep(r, s); return; } }
   transition(r, '', 1, 'night_end');
 }
 function nextNightFrom(r, cur){
   const order = r.settings.nightOrder || defaultNightOrder();
   let i = cur ? order.indexOf(cur) + 1 : 0;
   if (i < 0) i = 0;
-  while (i < order.length){
-    const s = order[i];
-    if (aliveRole(r, s).length > 0){ startNightStep(r, s); return; }
-    i++;
-  }
+  while (i < order.length){ const s = order[i]; if (aliveRole(r, s).length > 0){ startNightStep(r, s); return; } i++; }
   resolveNight(r);
 }
 
 function advanceStep(r){
-  const g = r.game;
-  if (!g || g.winner) return;
-
+  const g = r.game; if (!g || g.winner) return;
   switch (g.step){
-    case 'night_wolves':
-    case 'night_seer':
-    case 'night_witch':
-    case 'night_guard': {
-      const nm = NIGHT_NAME[g.step] || '角色';
+    case 'night_wolves': case 'night_seer': case 'night_witch': case 'night_guard': {
       g.afterTransitionFrom = g.step;
-      transition(r, nm + '请闭眼', 3, 'NEXT_NIGHT');
-      break;
+      transition(r, NIGHT_NAME[g.step] + '请闭眼', 3, 'NEXT_NIGHT'); break;
     }
     case 'transition': {
-      const p = g.afterTransition;
-      g.afterTransition = null;
-      if (!p) break;
+      const p = g.afterTransition; g.afterTransition = null; if (!p) break;
       if (p === 'END_NIGHT') resolveNight(r);
       else if (p === 'NEXT_NIGHT') nextNightFrom(r, g.afterTransitionFrom || null);
       else if (p === 'night_end') setStep(r, 'night_end', 3, '请所有玩家睁眼');
@@ -752,34 +505,20 @@ function advanceStep(r){
       else if (p === 'day_speech') prepareDaySpeech(r);
       else if (p === 'day_vote') goDayVote(r);
       else if (p === 'next_night') startNextNight(r);
-      else if (p.startsWith('night_')){
-        if (aliveRole(r, p).length > 0) startNightStep(r, p);
-        else nextNightFrom(r, p);
-      }
+      else if (p.startsWith('night_')){ if (aliveRole(r, p).length > 0) startNightStep(r, p); else nextNightFrom(r, p); }
       break;
     }
     case 'night_end':
       g.phase = 'day';
-      if (g.night === 1) startSheriffSignup(r);
-      else goAnnounce(r);
-      break;
-
+      if (g.night === 1) startSheriffSignup(r); else goAnnounce(r); break;
     case 'sheriff_signup': {
-      if (g.candidates.length === 0){
-        logMsg(r, '无人上警，本局无警长。');
-        goAnnounce(r);
-      } else {
-        const n = r.players.length;
-        const rand = Math.floor(Math.random() * n) + 1;
-        let list = g.candidates.slice();
-        list.sort((a,b) => r.players.findIndex(p=>p.id===a) - r.players.findIndex(p=>p.id===b));
+      if (g.candidates.length === 0){ logMsg(r, '无人上警。'); goAnnounce(r); }
+      else {
+        const n = r.players.length; const rand = Math.floor(Math.random() * n) + 1;
+        let list = g.candidates.slice(); list.sort((a,b) => r.players.findIndex(p=>p.id===a) - r.players.findIndex(p=>p.id===b));
         if (rand % 2 === 0) list.reverse();
-        g.speakList = list;
-        g.speakIdx = 0;
-        g.speakKind = 'sheriff';
-        startSpeaker(r);
-      }
-      break;
+        g.speakList = list; g.speakIdx = 0; g.speakKind = 'sheriff'; startSpeaker(r);
+      } break;
     }
     case 'speech': nextSpeaker(r); break;
     case 'sheriff_withdraw': startSheriffVote(r); break;
@@ -798,603 +537,313 @@ function resolveNight(r){
   const voteVals = Object.values(g.wolfVotes || {});
   let killTarget = null;
   if (voteVals.length){
-    const cnt = {};
-    voteVals.forEach(v => cnt[v] = (cnt[v] || 0) + 1);
-    let best = 0;
-    for (const k in cnt) if (cnt[k] > best){ best = cnt[k]; killTarget = k; }
+    const cnt = {}; voteVals.forEach(v => cnt[v] = (cnt[v] || 0) + 1);
+    let best = 0; for (const k in cnt) if (cnt[k] > best){ best = cnt[k]; killTarget = k; }
   }
   const deaths = [];
   if (killTarget){
-    const guarded = g.guardTarget === killTarget;
-    const healed  = g.witchHeal;
+    const guarded = g.guardTarget === killTarget; const healed = g.witchHeal;
     let dead = true, noShoot = false;
     if (guarded && healed){ dead = true; noShoot = true; }
-    else if (guarded)      dead = false;
-    else if (healed)       dead = false;
-    else                   dead = true;
+    else if (guarded) dead = false;
+    else if (healed) dead = false;
     if (dead) deaths.push({ id: killTarget, by:'wolf', noShoot });
   }
-  if (g.witchPoison && !deaths.some(d => d.id === g.witchPoison)){
-    deaths.push({ id: g.witchPoison, by:'poison', noShoot:true });
-  }
+  if (g.witchPoison && !deaths.some(d => d.id === g.witchPoison)) deaths.push({ id: g.witchPoison, by:'poison', noShoot:true });
   if (g.witchHeal) g.witchHealUsed = true;
   if (g.witchPoison) g.witchPoisonUsed = true;
-
   g.lastNightDeaths = deaths.map(d => d.id);
 
   const kingDied = [];
   deaths.forEach(d => {
-    const p = pById(r, d.id);
-    if (!p || !p.alive) return;
-    killPlayer(r, p, d.by);
-    logMsg(r, `第 ${g.night} 夜，${pNum(r, p.id)} 号玩家死亡`);
-    if (p.role === 'wolfking' && !d.noShoot && d.by !== 'poison' && !g.wolfKingUsed){
-      kingDied.push(p.id);
-    }
+    const p = pById(r, d.id); if (!p || !p.alive) return;
+    killPlayer(r, p, d.by); logMsg(r, `第 ${g.night} 夜，${pNum(r, p.id)} 号死亡`);
+    if (p.role === 'wolfking' && !d.noShoot && d.by !== 'poison' && !g.wolfKingUsed) kingDied.push(p.id);
   });
 
-  g.lastDeaths = g.lastNightDeaths.slice();
-  g.wolfVotes = {};
-  g.guardTarget = null;
-  g.witchHeal = false;
-  g.witchPoison = null;
-  g.seerDone = false;
-
-  const win = checkWin(r);
-  if (win){ gameOver(r, win); return; }
-
+  g.lastDeaths = g.lastNightDeaths.slice(); g.wolfVotes = {}; g.guardTarget = null; g.witchHeal = false; g.witchPoison = null; g.seerDone = false;
+  const win = checkWin(r); if (win){ gameOver(r, win); return; }
   if (kingDied.length > 0){
-    g.wolfKingUsed = true;
-    g.hunterId = kingDied[0];
-    g.hunterDone = false;
-    g.hunterShot = null;
-    g.step = 'wolfking_shoot'; g.stepSeq++;
-    g.duration = r.settings.actionTime * 1000;
-    g.deadline = now() + g.duration;
-    g.announce = '狼王请选择开枪目标';
-    return;
+    g.wolfKingUsed = true; g.hunterId = kingDied[0]; g.hunterDone = false; g.hunterShot = null;
+    g.step = 'wolfking_shoot'; g.stepSeq++; g.duration = r.settings.wolfTime * 1000; g.deadline = now() + g.duration;
+    g.announce = '狼王请选择开枪目标'; return;
   }
   transition(r, '', 1, 'night_end');
 }
 
-function startSheriffSignup(r){
-  const g = r.game;
-  g.candidates = []; g.withdrawn = []; g.sheriffVotes = {}; g.sheriff = null;
-  setStep(r, 'sheriff_signup', 8, '上警玩家请点亮屏幕前的按钮');
-}
+function startSheriffSignup(r){ const g = r.game; g.candidates = []; g.withdrawn = []; g.sheriffVotes = {}; g.sheriff = null; setStep(r, 'sheriff_signup', 8, '上警玩家请点亮屏幕前的按钮'); }
 function startSpeaker(r){
-  const g = r.game;
-  const pid = g.speakList[g.speakIdx];
+  const g = r.game; const pid = g.speakList[g.speakIdx];
   if (!pid){ endSpeeches(r); return; }
-  setStep(r, 'speech', r.settings.speechTime, `请 ${pNum(r, pid)} 号玩家开始发言`);
+  let dur = g.speakKind === 'sheriff' ? r.settings.sheriffSpeechTime : r.settings.speechTime;
+  setStep(r, 'speech', dur, `请 ${pNum(r, pid)} 号玩家开始发言`);
 }
-function nextSpeaker(r){
-  const g = r.game;
-  g.speakIdx++;
-  if (g.speakIdx >= g.speakList.length){ endSpeeches(r); return; }
-  startSpeaker(r);
-}
+function nextSpeaker(r){ const g = r.game; g.speakIdx++; if (g.speakIdx >= g.speakList.length){ endSpeeches(r); return; } startSpeaker(r); }
 function endSpeeches(r){
   const g = r.game;
-  if (g.speakKind === 'sheriff'){
-    setStep(r, 'sheriff_withdraw', 5, '五秒钟的退水自爆时间');
-  } else if (g.speakKind === 'lastwords'){
-    g.speakKind = null;
-    const next = g.afterLastWords || 'day_speech';
-    g.afterLastWords = null;
-    transition(r, '', 1, next);
-  } else {
-    g.speakKind = null;
-    transition(r, '', 1, 'day_vote');
-  }
+  if (g.speakKind === 'sheriff') setStep(r, 'sheriff_withdraw', 5, '五秒钟的退水自爆时间');
+  else if (g.speakKind === 'lastwords'){ g.speakKind = null; const next = g.afterLastWords || 'day_speech'; g.afterLastWords = null; transition(r, '', 1, next); }
+  else { g.speakKind = null; transition(r, '', 1, 'day_vote'); }
 }
 function startSheriffVote(r){
-  const g = r.game;
-  const remain = g.candidates.filter(id => !g.withdrawn.includes(id));
-  if (remain.length === 0){
-    logMsg(r, '所有上警玩家已退水，本局无警长。');
-    goAnnounce(r); return;
-  }
-  if (remain.length === 1){
-    g.sheriff = remain[0];
-    const p = pById(r, remain[0]);
-    if (p) p.isSheriff = true;
-    logMsg(r, `${pNum(r, remain[0])} 号玩家自动当选警长`);
-    setStep(r, 'sheriff_result', 3, `${pNum(r, remain[0])} 号玩家当选警长`);
-    return;
-  }
-  g.sheriffVotes = {};
-  setStep(r, 'sheriff_vote', 10, '请未上警的玩家投票');
+  const g = r.game; const remain = g.candidates.filter(id => !g.withdrawn.includes(id));
+  if (remain.length === 0){ logMsg(r, '所有上警玩家已退水。'); goAnnounce(r); return; }
+  if (remain.length === 1){ g.sheriff = remain[0]; const p = pById(r, remain[0]); if (p) p.isSheriff = true; logMsg(r, `${pNum(r, remain[0])} 号自动当选警长`); setStep(r, 'sheriff_result', 3, `${pNum(r, remain[0])} 号当选警长`); return; }
+  g.sheriffVotes = {}; setStep(r, 'sheriff_vote', 10, '请未上警的玩家投票');
 }
 function goSheriffResult(r){
-  const g = r.game;
-  const remain = g.candidates.filter(id => !g.withdrawn.includes(id));
-  const cnt = {};
-  for (const [voter, target] of Object.entries(g.sheriffVotes)){
-    if (!remain.includes(target)) continue;
-    cnt[target] = (cnt[target] || 0) + 1;
-  }
+  const g = r.game; const remain = g.candidates.filter(id => !g.withdrawn.includes(id)); const cnt = {};
+  for (const [voter, target] of Object.entries(g.sheriffVotes)){ if (remain.includes(target)) cnt[target] = (cnt[target] || 0) + 1; }
   let best = null, bestN = 0, tie = false;
-  for (const k in cnt){
-    if (cnt[k] > bestN){ bestN = cnt[k]; best = k; tie = false; }
-    else if (cnt[k] === bestN) tie = true;
-  }
-  if (best && !tie){
-    g.sheriff = best;
-    const p = pById(r, best);
-    if (p) p.isSheriff = true;
-    logMsg(r, `${pNum(r, best)} 号玩家当选警长（${bestN} 票）`);
-    setStep(r, 'sheriff_result', 3, `${pNum(r, best)} 号玩家当选警长`);
-  } else {
-    logMsg(r, '警长投票平票或无人投票，本局无警长。');
-    setStep(r, 'sheriff_result', 3, '本局无警长');
-  }
+  for (const k in cnt){ if (cnt[k] > bestN){ bestN = cnt[k]; best = k; tie = false; } else if (cnt[k] === bestN) tie = true; }
+  if (best && !tie){ g.sheriff = best; const p = pById(r, best); if (p) p.isSheriff = true; logMsg(r, `${pNum(r, best)} 号当选警长`); setStep(r, 'sheriff_result', 3, `${pNum(r, best)} 号当选警长`); }
+  else { logMsg(r, '平票，无警长。'); setStep(r, 'sheriff_result', 3, '本局无警长'); }
 }
 
 function goAnnounce(r){
-  const g = r.game;
-  const deaths = g.lastNightDeaths;
-  if (deaths.length === 0){
-    setStep(r, 'announce', 4, '昨夜是平安夜');
-  } else {
-    const nums = deaths.map(id => pNum(r, id)).join('、');
-    setStep(r, 'announce', 4, `昨夜死亡的是 ${nums} 号玩家`);
-  }
+  const g = r.game; const deaths = g.lastNightDeaths;
+  if (deaths.length === 0) setStep(r, 'announce', 4, '昨夜是平安夜');
+  else setStep(r, 'announce', 4, `昨夜死亡的是 ${deaths.map(id => pNum(r, id)).join('、')} 号玩家`);
 }
 function afterAnnounce(r){
-  const g = r.game;
-  const deaths = g.lastNightDeaths;
+  const g = r.game; const deaths = g.lastNightDeaths;
   if (g.night === 1 && deaths.length > 0){
     const list = deaths.filter(id => pById(r, id));
-    if (list.length){
-      g.speakList = list;
-      g.speakIdx = 0;
-      g.speakKind = 'lastwords';
-      g.afterLastWords = 'day_speech';
-      startLastWords(r);
-      return;
-    }
+    if (list.length){ g.speakList = list; g.speakIdx = 0; g.speakKind = 'lastwords'; g.afterLastWords = 'day_speech'; startLastWords(r); return; }
   }
   transition(r, '', 1, 'day_speech');
 }
 function startLastWords(r){
-  const g = r.game;
-  const pid = g.speakList[g.speakIdx];
+  const g = r.game; const pid = g.speakList[g.speakIdx];
   if (!pid){ endSpeeches(r); return; }
-  g.step = 'speech'; g.stepSeq++;
-  g.duration = r.settings.lastWordsTime * 1000;
-  g.deadline = now() + g.duration;
+  g.step = 'speech'; g.stepSeq++; g.duration = r.settings.lastWordsTime * 1000; g.deadline = now() + g.duration;
   g.announce = `请 ${pNum(r, pid)} 号玩家发表遗言`;
 }
 
 function prepareDaySpeech(r){
-  const g = r.game;
-  const sP = g.sheriff ? pById(r, g.sheriff) : null;
-  const sAlive = sP && sP.alive;
-  if (sAlive){
-    g.orderChosen = false;
-    g.orderMode = null;
-    setStep(r, 'sheriff_order', 30, '请警长选择发言顺序');
-    return;
-  }
+  const g = r.game; const sP = g.sheriff ? pById(r, g.sheriff) : null; const sAlive = sP && sP.alive;
+  if (sAlive){ g.orderChosen = false; g.orderMode = null; setStep(r, 'sheriff_order', 30, '请警长选择发言顺序'); return; }
   if (g.sheriff && !sAlive) g.sheriff = null;
-  const n = r.players.length;
-  const rand = Math.floor(Math.random() * n) + 1;
-  g.orderMode = (rand % 2 === 0) ? 'reverse' : 'forward';
-  logMsg(r, `随机数为 ${rand}，${g.orderMode === 'reverse' ? '逆序' : '顺序'}发言`);
-  buildDaySpeechList(r);
+  const rand = Math.floor(Math.random() * r.players.length) + 1; g.orderMode = (rand % 2 === 0) ? 'reverse' : 'forward';
+  logMsg(r, `随机数为 ${rand}，${g.orderMode === 'reverse' ? '逆序' : '顺序'}发言`); buildDaySpeechList(r);
 }
 function buildDaySpeechList(r){
-  const g = r.game;
-  const alive = r.players.filter(p => p.alive);
-  if (alive.length === 0){ transition(r, '', 1, 'day_vote'); return; }
-  let list = [];
-  const sP = g.sheriff ? pById(r, g.sheriff) : null;
-  const sAlive = sP && sP.alive;
+  const g = r.game; let list = [];
+  const sP = g.sheriff ? pById(r, g.sheriff) : null; const sAlive = sP && sP.alive;
   if (sAlive && g.orderMode){
     const sIdx = r.players.findIndex(p => p.id === g.sheriff);
-    if (g.orderMode === 'prev'){
-      const startIdx = (sIdx - 1 + r.players.length) % r.players.length;
-      list = collectOrder(r, startIdx, -1);
-    } else {
-      const startIdx = (sIdx + 1) % r.players.length;
-      list = collectOrder(r, startIdx, 1);
-    }
+    if (g.orderMode === 'prev') list = collectOrder(r, (sIdx - 1 + r.players.length) % r.players.length, -1);
+    else list = collectOrder(r, (sIdx + 1) % r.players.length, 1);
   } else {
-    if (g.orderMode === 'reverse') list = r.players.filter(p => p.alive).slice().reverse();
-    else                           list = r.players.filter(p => p.alive).slice();
+    list = r.players.filter(p => p.alive);
+    if (g.orderMode === 'reverse') list.reverse();
   }
   if (!list.length){ transition(r, '', 1, 'day_vote'); return; }
-  g.speakList = list.map(p => p.id);
-  g.speakIdx = 0;
-  g.speakKind = 'day';
-  startSpeaker(r);
+  g.speakList = list.map(p => p.id); g.speakIdx = 0; g.speakKind = 'day'; startSpeaker(r);
 }
 function collectOrder(r, startIdx, dir){
-  const n = r.players.length;
-  const out = [];
-  for (let i = 0; i < n; i++){
-    const idx = (startIdx + dir * i + n * 2) % n;
-    const p = r.players[idx];
-    if (p && p.alive) out.push(p);
-  }
+  const n = r.players.length; const out = [];
+  for (let i = 0; i < n; i++){ const idx = (startIdx + dir * i + n * 2) % n; const p = r.players[idx]; if (p && p.alive) out.push(p); }
   return out;
 }
 
-function goDayVote(r){
-  r.game.dayVotes = {};
-  setStep(r, 'day_vote', 10, '请所有玩家投票');
-}
+function goDayVote(r){ r.game.dayVotes = {}; setStep(r, 'day_vote', 10, '请所有玩家投票'); }
 function tallyDayVote(r){
-  const g = r.game;
-  const cnt = {};
+  const g = r.game; const cnt = {};
   for (const [voter, target] of Object.entries(g.dayVotes)){
-    const vp = pById(r, voter);
-    const tp = pById(r, target);
+    const vp = pById(r, voter); const tp = pById(r, target);
     if (!vp || !vp.alive || !tp || !tp.alive) continue;
-    const w = vp.isSheriff ? 1.5 : 1;
-    cnt[target] = (cnt[target] || 0) + w;
+    cnt[target] = (cnt[target] || 0) + (vp.isSheriff ? 1.5 : 1);
   }
   let best = null, bestN = 0, tie = false;
-  for (const k in cnt){
-    if (cnt[k] > bestN){ bestN = cnt[k]; best = k; tie = false; }
-    else if (cnt[k] === bestN) tie = true;
-  }
-  if (!best || tie || bestN <= 0){
-    g.lastVoteOut = null;
-    logMsg(r, '投票平票或无人得票，无人出局。');
-    setStep(r, 'day_vote_result', 4, '本轮投票平票，无人出局');
-    return;
-  }
-  g.lastVoteOut = best;
-  logMsg(r, `${pNum(r, best)} 号玩家被投票出局（${bestN} 票）`);
-  setStep(r, 'day_vote_result', 4, `${pNum(r, best)} 号玩家被投票出局`);
+  for (const k in cnt){ if (cnt[k] > bestN){ bestN = cnt[k]; best = k; tie = false; } else if (cnt[k] === bestN) tie = true; }
+  if (!best || tie || bestN <= 0){ g.lastVoteOut = null; logMsg(r, '平票，无人出局。'); setStep(r, 'day_vote_result', 4, '平票，无人出局'); return; }
+  g.lastVoteOut = best; logMsg(r, `${pNum(r, best)} 号被投出局`); setStep(r, 'day_vote_result', 4, `${pNum(r, best)} 号被投出局`);
 }
 function afterDayVoteResult(r){
-  const g = r.game;
-  const outId = g.lastVoteOut;
+  const g = r.game; const outId = g.lastVoteOut;
   if (outId){
     const p = pById(r, outId);
     if (p && p.alive){
       killPlayer(r, p, 'vote');
-      if (p.role === 'idiot') logMsg(r, `${pNum(r, outId)} 号玩家是【白痴】！`);
-      const win = checkWin(r);
-      if (win){ gameOver(r, win); return; }
+      if (p.role === 'idiot') logMsg(r, `${pNum(r, outId)} 号是【白痴】！`);
+      const win = checkWin(r); if (win){ gameOver(r, win); return; }
       if (p.role === 'wolfking' && !g.wolfKingUsed){
-        g.wolfKingUsed = true;
-        g.hunterId = outId;
-        g.hunterDone = false;
-        g.hunterShot = null;
-        g.step = 'wolfking_shoot'; g.stepSeq++;
-        g.duration = r.settings.actionTime * 1000;
-        g.deadline = now() + g.duration;
-        g.announce = '狼王请选择开枪目标';
-        return;
+        g.wolfKingUsed = true; g.hunterId = outId; g.hunterDone = false; g.hunterShot = null;
+        g.step = 'wolfking_shoot'; g.stepSeq++; g.duration = r.settings.wolfTime * 1000; g.deadline = now() + g.duration;
+        g.announce = '狼王请选择开枪目标'; return;
       }
-      g.speakList = [outId];
-      g.speakIdx = 0;
-      g.speakKind = 'lastwords';
-      g.afterLastWords = 'next_night';
-      startLastWords(r);
-      return;
+      g.speakList = [outId]; g.speakIdx = 0; g.speakKind = 'lastwords'; g.afterLastWords = 'next_night'; startLastWords(r); return;
     }
   }
   transition(r, '', 1, 'next_night');
 }
 
 function doWolfKingShot(r){
-  const g = r.game;
-  const target = g.hunterShot;
-  const fromNight = (g.phase === 'night');
-  g.hunterDone = false;
-  g.hunterId = null;
-  if (target){
-    const p = pById(r, target);
-    if (p && p.alive){
-      killPlayer(r, p, 'hunter');
-      logMsg(r, `狼王开枪带走了 ${pNum(r, target)} 号玩家`);
-    }
-  }
-  const win = checkWin(r);
-  if (win){ gameOver(r, win); return; }
-  if (fromNight) transition(r, '', 1, 'night_end');
-  else           transition(r, '', 1, 'next_night');
+  const g = r.game; const target = g.hunterShot; const fromNight = (g.phase === 'night');
+  g.hunterDone = false; g.hunterId = null;
+  if (target){ const p = pById(r, target); if (p && p.alive){ killPlayer(r, p, 'hunter'); logMsg(r, `狼王开枪带走了 ${pNum(r, target)} 号`); } }
+  const win = checkWin(r); if (win){ gameOver(r, win); return; }
+  if (fromNight) transition(r, '', 1, 'night_end'); else transition(r, '', 1, 'next_night');
 }
 
 function startNextNight(r){
-  const g = r.game;
-  g.night++;
-  g.phase = 'night';
-  g.lastNightDeaths = [];
-  g.lastDeaths = [];
-  g.lastVoteOut = null;
-  g.dayVotes = {};
-  g.witchHeal = false;
-  g.witchPoison = null;
-  g.guardTarget = null;
-  g.orderMode = null;
-  g.afterTransitionFrom = null;
-  g.afterLastWords = null;
-  logMsg(r, `第 ${g.night} 夜降临…`);
-  startNightFromBeginning(r);
+  const g = r.game; g.night++; g.phase = 'night';
+  g.lastNightDeaths = []; g.lastDeaths = []; g.lastVoteOut = null; g.dayVotes = {};
+  g.witchHeal = false; g.witchPoison = null; g.guardTarget = null; g.orderMode = null; g.afterTransitionFrom = null; g.afterLastWords = null;
+  logMsg(r, `第 ${g.night} 夜降临…`); startNightFromBeginning(r);
 }
 
 function checkWin(r){
-  const wolves = aliveWolves(r);
-  const gods = aliveGods(r);
-  const vills = aliveVills(r);
+  const wolves = aliveWolves(r), gods = aliveGods(r), vills = aliveVills(r);
   if (wolves.length === 0) return 'good';
-  if (gods.length === 0) return 'wolf';
-  if (vills.length === 0) return 'wolf';
+  if (gods.length === 0 || vills.length === 0) return 'wolf';
   return null;
 }
 function gameOver(r, winner){
-  const g = r.game;
-  g.winner = winner;
-  g.step = 'game_over'; g.stepSeq++;
-  g.deadline = 0;
+  const g = r.game; g.winner = winner; g.step = 'game_over'; g.stepSeq++; g.deadline = 0;
   g.announce = winner === 'good' ? '好人阵营获得胜利' : '狼人阵营获得胜利';
   logMsg(r, winner === 'good' ? '🎉 好人阵营获胜！' : '🐺 狼人阵营获胜！');
 }
 
-/* ============================================================
-   房主循环
-   ============================================================ */
-let hostTimer = null;
 function startHostLoop(){
-  if (hostTimer) clearInterval(hostTimer);
-  hostTimer = setInterval(() => {
+  setInterval(() => {
     if (!isHost || !room) return;
-    const g = room.game;
-    let changed = false;
-    if (g && !g.winner && g.deadline && now() >= g.deadline){
-      advanceStep(room);
-      changed = true;
-    }
+    const g = room.game; let changed = false;
+    if (g && !g.winner && g.deadline && now() >= g.deadline){ advanceStep(room); changed = true; }
     if (g && !g.winner && checkEarly(room)) changed = true;
     if (changed) broadcastState();
   }, 100);
 }
-
 function checkEarly(r){
-  const g = r.game;
-  if (!g || g.winner) return false;
+  const g = r.game; if (!g || g.winner) return false;
   let changed = false;
   switch (g.step){
-    case 'night_wolves': {
-      const wolves = aliveWolves(r);
-      if (wolves.length && wolves.every(w => g.wolfVotes[w.id])){ advanceStep(r); changed = true; }
-      break;
-    }
+    case 'night_wolves': if (aliveWolves(r).length && aliveWolves(r).every(w => g.wolfVotes[w.id])){ advanceStep(r); changed = true; } break;
     case 'night_seer': if (g.seerDone){ advanceStep(r); changed = true; } break;
     case 'night_witch': if (g.witchDone){ advanceStep(r); changed = true; } break;
     case 'night_guard': if (g.guardDone){ advanceStep(r); changed = true; } break;
-    case 'sheriff_vote': {
-      const voters = r.players.filter(p => p.alive && !g.candidates.includes(p.id));
-      if (voters.length && voters.every(v => g.sheriffVotes[v.id])){ advanceStep(r); changed = true; }
-      break;
-    }
+    case 'sheriff_vote': if (r.players.filter(p => p.alive && !g.candidates.includes(p.id)).every(v => g.sheriffVotes[v.id])){ advanceStep(r); changed = true; } break;
     case 'sheriff_order': if (g.orderChosen){ advanceStep(r); changed = true; } break;
-    case 'day_vote': {
-      const voters = r.players.filter(p => p.alive);
-      if (voters.length && voters.every(v => g.dayVotes[v.id])){ advanceStep(r); changed = true; }
-      break;
-    }
+    case 'day_vote': if (r.players.filter(p => p.alive).every(v => g.dayVotes[v.id])){ advanceStep(r); changed = true; } break;
     case 'wolfking_shoot': if (g.hunterDone){ advanceStep(r); changed = true; } break;
   }
   return changed;
 }
 
-/* ============================================================
-   玩家端循环
-   ============================================================ */
-let clientTimer = null;
-function startClientLoop(){
-  if (clientTimer) clearInterval(clientTimer);
-  clientTimer = setInterval(() => {
-    if (!connected || isHost) return;
-    if (localRoom) renderGame();
-  }, 200);
-}
+function startClientLoop(){ setInterval(() => { if (connected && !isHost && localRoom) renderGame(); }, 200); }
 
-/* ============================================================
-   语音
-   ============================================================ */
+/* ================= 渲染与事件 ================= */
 function speak(text){
-  if (!voiceOn || !text) return;
-  if (!('speechSynthesis' in window)) return;
-  try {
-    window.speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance(text);
-    u.lang = 'zh-CN'; u.rate = 1.05; u.volume = 1;
-    window.speechSynthesis.speak(u);
-  } catch(e){}
+  if (!voiceOn || !text || !('speechSynthesis' in window)) return;
+  try { window.speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(text); u.lang='zh-CN'; u.rate=1.05; window.speechSynthesis.speak(u); } catch(e){}
 }
-function sayOnce(key, text){
-  if (spoken.has(key)) return;
-  spoken.add(key);
-  speak(text);
-}
+function sayOnce(key, text){ if (spoken.has(key)) return; spoken.add(key); speak(text); }
 
-/* ============================================================
-   渲染
-   ============================================================ */
 function renderGame(){
-  const r = isHost ? room : localRoom;
-  if (!r) return;
-
-  const meId = myId;
-  const me = r.players.find(p => p.id === meId);
-  const g = r.game;
-
-  $('#hdRoom').textContent = r.id;
-  $('#hdName').textContent = me ? me.name : '-';
-  $('#hdStage').textContent =
-    r.stage === 'lobby' ? '准备中' :
-    (g && g.winner ? '已结束' : (g ? (g.phase === 'night' ? '夜晚' : '白天') : '游戏中'));
-
-  renderPlayers(r, g, me);
-  renderCenter(r, g, me);
-}
-
-function renderPlayers(r, g, me){
-  const n = r.players.length;
-  const half = Math.ceil(n / 2);
-  const leftP = r.players.slice(0, half);
-  const rightP = r.players.slice(half);
-
+  const r = isHost ? room : localRoom; if (!r) return;
+  const me = r.players.find(p => p.id === myId); const g = r.game;
+  $('#hdRoom').textContent = r.id; $('#hdName').textContent = me ? me.name : '-';
+  $('#hdStage').textContent = r.stage === 'lobby' ? '准备中' : (g && g.winner ? '已结束' : (g ? (g.phase === 'night' ? '夜晚' : '白天') : '游戏中'));
+  
+  // 渲染左右玩家
+  const n = r.players.length, half = Math.ceil(n / 2);
   const mk = (p, idx) => {
-    const cls = ['pcard'];
-    if (!p.alive) cls.push('dead');
-    if (p.id === myId) cls.push('me');
-    if (p.isSheriff) cls.push('sheriff');
+    const cls = ['pcard']; if (!p.alive) cls.push('dead'); if (p.id === myId) cls.push('me'); if (p.isSheriff) cls.push('sheriff');
     if (g && g.step === 'speech' && g.speakList[g.speakIdx] === p.id) cls.push('speaking');
     let tag = '';
     if (g && g.step === 'sheriff_signup' && g.candidates.includes(p.id)) tag = '<div class="tag">上警中</div>';
-    if (g && g.step === 'sheriff_withdraw' && g.candidates.includes(p.id) && !g.withdrawn.includes(p.id))
-      tag = '<div class="tag">可退水</div>';
-    return `<div class="${cls.join(' ')}">
-      <div class="num">${idx + 1}</div>
-      <div class="pname">${esc(p.name)}</div>${tag}
-    </div>`;
+    if (g && g.step === 'sheriff_withdraw' && g.candidates.includes(p.id) && !g.withdrawn.includes(p.id)) tag = '<div class="tag">可退水</div>';
+    return `<div class="${cls.join(' ')}"><div class="num">${idx + 1}</div><div class="pname">${esc(p.name)}</div>${tag}</div>`;
   };
-
-  const lh = leftP.map((p,i) => mk(p, i)).join('');
-  const rh = rightP.map((p,i) => mk(p, i + half)).join('');
+  const lh = r.players.slice(0, half).map((p,i) => mk(p, i)).join('');
+  const rh = r.players.slice(half).map((p,i) => mk(p, i + half)).join('');
   if (lh !== lastLeft){ $('#colLeft').innerHTML = lh; lastLeft = lh; }
   if (rh !== lastRight){ $('#colRight').innerHTML = rh; lastRight = rh; }
-}
 
-function esc(s){
-  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-}
-
-function renderCenter(r, g, me){
-  let html = '';
-  if (!me) return;
-  if (r.stage === 'lobby' || !g) html = buildLobby(r, me);
-  else if (g.winner) html = buildGameOver(r, g, me);
-  else html = buildPlaying(r, g, me);
-  if (html !== lastCenter){
-    $('#center').innerHTML = html;
-    lastCenter = html;
-  }
-  // 语音
+  // 渲染中间
+  let html = !me ? '' : (r.stage === 'lobby' || !g ? buildLobby(r, me) : (g.winner ? buildGameOver(r, g, me) : buildPlaying(r, g, me)));
+  if (html !== lastCenter){ $('#center').innerHTML = html; lastCenter = html; rebindDrag(); }
   if (g && !g.winner) handleVoice(r, g);
 }
 
+function esc(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
 function buildLobby(r, me){
-  const isHost = (myId === 'host');
-  const allReady = r.players.every(p => p.role) && r.players.length >= 3;
-  const s = r.settings;
-  const rc = s.roleCounts || defaultRoleCounts();
+  const isHost = (myId === 'host'), allReady = r.players.every(p => p.role) && r.players.length >= 3;
+  const s = r.settings, rc = s.roleCounts || defaultRoleCounts();
   const total = ROLE_LIST.reduce((a,k) => a + (rc[k] || 0), 0);
   let h = '';
 
-  h += `<div class="panel">
-    <h2>🎭 选择你的角色</h2>
-    <div class="role-pick">`;
+  h += `<div class="panel"><h2>🎭 选择你的角色</h2><div class="role-pick">`;
   ROLE_LIST.forEach(role => {
-    const limit = rc[role] || 0;
-    const used = r.players.filter(p => p.role === role).length;
-    const remain = Math.max(0, limit - used);
-    const mine = me.role === role;
+    const limit = rc[role] || 0, used = r.players.filter(p => p.role === role).length;
+    const remain = Math.max(0, limit - used), mine = me.role === role;
     const disabled = limit === 0 || (remain <= 0 && !mine);
     const cls = 'rbtn' + (mine ? ' sel' : '') + (disabled ? ' taken' : '');
-    h += `<button class="${cls}" data-action="pickRole" data-role="${role}">
-      ${ROLE_DEF[role].name}
-      <span class="rleft">已选 ${used}/${limit}</span>
-    </button>`;
+    h += `<button class="${cls}" data-action="pickRole" data-role="${role}">${ROLE_DEF[role].name}<span class="rleft">已选 ${used}/${limit}</span></button>`;
   });
-  h += `</div>
-    <div style="margin-top:14px;font-size:13px;color:#8b93bb">
-      你的角色：${me.role ? `<b style="color:#f1c40f">${ROLE_DEF[me.role].name}</b>` : '未选择'}
-    </div>
-  </div>`;
+  h += `</div><div style="margin-top:14px;font-size:13px;color:#8b93bb">你的角色：${me.role ? `<b style="color:#f1c40f">${ROLE_DEF[me.role].name}</b>` : '未选择'}</div></div>`;
 
-  h += `<div class="panel">
-    <h2>👥 房间玩家（${r.players.length} / ${s.maxPlayers}）</h2>
-    <div class="plist">`;
-  r.players.forEach((p, i) => {
-    const roleTxt = p.role ? ROLE_DEF[p.role].name : '未选';
-    h += `<div class="pchip">${i+1}号 · ${esc(p.name)} · ${roleTxt}</div>`;
-  });
+  h += `<div class="panel"><h2>👥 房间玩家（${r.players.length} / ${s.maxPlayers}）</h2><div class="plist">`;
+  r.players.forEach((p, i) => { h += `<div class="pchip">${i+1}号 · ${esc(p.name)} · ${p.role ? ROLE_DEF[p.role].name : '未选'}</div>`; });
   h += `</div></div>`;
 
-  h += `<div class="panel">
-    <h2>⚙️ 时长设置 ${isHost ? '' : '<span style="font-size:12px;color:#6b7290">（仅房主可调）</span>'}</h2>`;
+  h += `<div class="panel"><h2>⚙️ 时长设置 ${isHost ? '' : '<span style="font-size:12px;color:#6b7290">（仅房主可调）</span>'}</h2>`;
   const dis = isHost ? '' : 'disabled';
-  h += `<div class="setting-row">
-    <label>夜晚行动时长</label>
-    <input type="range" min="30" max="600" step="10" value="${s.actionTime}" ${dis} data-action="setting" data-key="actionTime">
-    <span class="val">${s.actionTime}s</span>
-  </div>
-  <div class="setting-row">
-    <label>发言时长</label>
-    <input type="range" min="30" max="600" step="10" value="${s.speechTime}" ${dis} data-action="setting" data-key="speechTime">
-    <span class="val">${s.speechTime}s</span>
-  </div>
-  <div class="setting-row">
-    <label>遗言时长</label>
-    <input type="range" min="30" max="600" step="10" value="${s.lastWordsTime}" ${dis} data-action="setting" data-key="lastWordsTime">
-    <span class="val">${s.lastWordsTime}s</span>
-  </div></div>`;
-
-  h += `<div class="panel">
-    <h2>🧩 玩家数量 &amp; 角色配置 ${isHost ? '' : '<span style="font-size:12px;color:#6b7290">（仅房主可调）</span>'}</h2>
-    <div class="setting-row">
-      <label>房间容量（玩家数量）</label>
-      <input type="range" min="3" max="18" step="1" value="${s.maxPlayers}" ${dis} data-action="setting" data-key="maxPlayers">
-      <span class="val">${s.maxPlayers}人</span>
+  const sliders = [
+    { k: 'speechTime', l: '白天发言时长' },
+    { k: 'sheriffSpeechTime', l: '警长发言时长' },
+    { k: 'lastWordsTime', l: '遗言时长' },
+    { k: 'wolfTime', l: '狼队行动时长' },
+    { k: 'seerTime', l: '预言家行动时长' },
+    { k: 'witchTime', l: '女巫行动时长' },
+    { k: 'guardTime', l: '守卫行动时长' }
+  ];
+  sliders.forEach(item => {
+    h += `<div class="setting-row">
+      <label>${item.l}</label>
+      <input type="range" min="30" max="600" step="10" value="${s[item.k] !== undefined ? s[item.k] : 30}" ${dis} data-action="setting" data-key="${item.k}">
+      <span class="val">${s[item.k] !== undefined ? s[item.k] : 30}s</span>
     </div>`;
+  });
+  h += `</div>`;
+
+  h += `<div class="panel"><h2>🧩 玩家数量 &amp; 角色配置 ${isHost ? '' : '<span style="font-size:12px;color:#6b7290">（仅房主可调）</span>'}</h2>
+    <div class="setting-row"><label>房间容量</label><input type="range" min="3" max="18" step="1" value="${s.maxPlayers}" ${dis} data-action="setting" data-key="maxPlayers"><span class="val">${s.maxPlayers}人</span></div>`;
   ROLE_LIST.forEach(role => {
-    const cnt = rc[role] || 0;
     h += `<div class="role-cfg-row">
       <span class="rname">${ROLE_DEF[role].name}</span>
       <button ${dis} data-action="roleMinus" data-role="${role}">−</button>
-      <span class="rnum">${cnt}</span>
+      <span class="rnum">${rc[role] || 0}</span>
       <button ${dis} data-action="rolePlus" data-role="${role}">＋</button>
     </div>`;
   });
-  const warn = total !== s.maxPlayers ? ' warn' : '';
-  h += `<div class="total-line${warn}">角色总数 ${total} / 房间容量 ${s.maxPlayers}</div></div>`;
+  h += `<div class="total-line ${total !== s.maxPlayers ? 'warn' : ''}">角色总数 ${total} / 房间容量 ${s.maxPlayers}</div></div>`;
 
-  h += `<div class="panel">
-    <h2>🌙 夜晚行动顺序 ${isHost ? '' : '<span style="font-size:12px;color:#6b7290">（仅房主可调）</span>'}</h2>`;
+  h += `<div class="panel"><h2>🌙 夜晚行动顺序 ${isHost ? '' : '<span style="font-size:12px;color:#6b7290">（拖拽三横杠排序）</span>'}</h2>`;
   const order = s.nightOrder || defaultNightOrder();
-  if (!order.length){
-    h += `<div class="order-empty">当前没有任何夜晚行动步骤</div>`;
-  } else {
+  if (!order.length) h += `<div class="order-empty">没有步骤</div>`;
+  else {
     order.forEach((step, i) => {
-      h += `<div class="order-item">
+      h += `<div class="order-item" draggable="${isHost}" data-idx="${i}">
         <span class="ord-name">${i+1}. ${NIGHT_NAME[step] || step}</span>
-        <button ${dis} data-action="moveNight" data-idx="${i}" data-dir="-1">↑</button>
-        <button ${dis} data-action="moveNight" data-idx="${i}" data-dir="1">↓</button>
-        <button ${dis} data-action="removeNight" data-step="${step}">✕</button>
+        ${isHost ? `<span class="drag-handle" title="按住拖动排序">≡</span>` : ''}
+        ${isHost ? `<button data-action="removeNight" data-step="${step}">✕</button>` : ''}
       </div>`;
     });
   }
   const missing = NIGHT_STEPS.filter(st => !order.includes(st));
   if (missing.length){
     h += `<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px">`;
-    missing.forEach(st => {
-      h += `<button ${dis} data-action="addNight" data-step="${st}" style="font-size:12px;padding:6px 12px">+ ${NIGHT_NAME[st]}</button>`;
-    });
+    missing.forEach(st => { h += `<button ${dis} data-action="addNight" data-step="${st}" style="font-size:12px;padding:6px 12px">+ ${NIGHT_NAME[st]}</button>`; });
     h += `</div>`;
   }
   h += `</div>`;
 
-  h += `<div class="panel">
-    <h2>🚀 开始游戏</h2>`;
-  if (isHost){
-    h += `<div class="btnrow">
-      <button class="primary" data-action="startGame" ${allReady ? '' : 'disabled'}>
-        ${allReady ? '开始游戏' : '等待所有玩家选择角色…'}
-      </button>
-    </div>`;
-  } else {
-    h += `<div style="text-align:center;color:#6b7290;font-size:13px">等待房主开始游戏…</div>`;
-  }
+  h += `<div class="panel"><h2>🚀 开始游戏</h2>`;
+  if (isHost) h += `<div class="btnrow"><button class="primary" data-action="startGame" ${allReady?'':'disabled'}>${allReady?'开始游戏':'等待玩家选角色…'}</button></div>`;
+  else h += `<div style="text-align:center;color:#6b7290;font-size:13px">等待房主开始…</div>`;
   h += `</div>`;
   return h;
 }
@@ -1403,333 +852,200 @@ function buildPlaying(r, g, me){
   const roleDef = me.role ? ROLE_DEF[me.role] : null;
   let h = `<div class="panel" style="text-align:center;padding:14px">
     <div style="font-size:12px;color:#8b93bb;margin-bottom:6px">你的身份</div>
-    <span class="rolebadge ${roleDef && roleDef.camp === 'wolf' ? 'role-wolf' : 'role-good'}">
-      ${roleDef ? roleDef.name : '未知'}
-    </span>
+    <span class="rolebadge ${roleDef && roleDef.camp === 'wolf' ? 'role-wolf' : 'role-good'}">${roleDef ? roleDef.name : '未知'}</span>
     ${me.alive ? '' : '<div style="color:#e74c3c;font-size:12px;margin-top:6px">你已出局</div>'}
   </div>`;
 
   const titles = {
-    night_wolves:'🌙 狼人行动', night_seer:'🌙 预言家行动',
-    night_witch:'🌙 女巫行动', night_guard:'🌙 守卫行动',
-    night_end:'🌅 天亮了', transition:'⏳ 请稍候',
-    sheriff_signup:'📢 警长竞选', sheriff_withdraw:'📢 退水时间',
-    sheriff_vote:'🗳️ 警长投票', sheriff_result:'📢 警长结果',
-    announce:'📰 公布死讯', speech:'🗣️ 发言中',
-    sheriff_order:'📢 警长选择顺序',
-    day_vote:'🗳️ 白天投票', day_vote_result:'📰 投票结果',
-    wolfking_shoot:'🔫 狼王开枪', game_over:'🏁 游戏结束'
+    night_wolves:'🌙 狼人行动', night_seer:'🌙 预言家行动', night_witch:'🌙 女巫行动', night_guard:'🌙 守卫行动',
+    night_end:'🌅 天亮了', transition:'⏳ 请稍候', sheriff_signup:'📢 警长竞选', sheriff_withdraw:'📢 退水时间',
+    sheriff_vote:'🗳️ 警长投票', sheriff_result:'📢 警长结果', announce:'📰 公布死讯', speech:'🗣️ 发言中',
+    sheriff_order:'📢 警长选择顺序', day_vote:'🗳️ 白天投票', day_vote_result:'📰 投票结果', wolfking_shoot:'🔫 狼王开枪', game_over:'🏁 游戏结束'
   };
-
-  h += `<div class="panel">
-    <div class="stage-title">${titles[g.step] || ''}</div>
-    <div class="stage-sub">第 ${g.night} ${g.phase === 'night' ? '夜' : '天'}</div>`;
+  h += `<div class="panel"><div class="stage-title">${titles[g.step] || ''}</div><div class="stage-sub">第 ${g.night} ${g.phase === 'night' ? '夜' : '天'}</div>`;
   if (g.deadline){
     const remain = Math.max(0, Math.ceil((g.deadline - (now() + (isHost ? 0 : clockOffset))) / 1000));
     h += `<div class="timer ${remain <= 10 ? 'warn' : ''}">${remain}s</div>`;
   }
   h += buildStepBody(r, g, me) + `</div>`;
-
-  if (g.log && g.log.length){
-    h += `<div class="panel" style="padding:14px">
-      <h3 style="margin-top:0">📜 事件记录</h3>
-      <div class="logbox">${g.log.slice().reverse().map(t => `<div>${esc(t)}</div>`).join('')}</div>
-    </div>`;
-  }
+  if (g.log && g.log.length) h += `<div class="panel" style="padding:14px"><h3 style="margin-top:0">📜 事件记录</h3><div class="logbox">${g.log.slice().reverse().map(t => `<div>${esc(t)}</div>`).join('')}</div></div>`;
   return h;
 }
 
 function buildStepBody(r, g, me){
   let h = '';
-
   if (g.step === 'night_wolves'){
     const isWolf = me.alive && ROLE_DEF[me.role] && ROLE_DEF[me.role].camp === 'wolf';
-    if (!isWolf){
-      h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:20px">请闭眼…</div>`;
-    } else {
+    if (!isWolf) h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:20px">请闭眼…</div>`;
+    else {
       const others = aliveWolves(r).filter(p => p.id !== me.id);
-      h += `<div style="text-align:center;font-size:13px;color:#e07bff;margin-bottom:8px">
-        队友：${others.length ? others.map(p => pNum(r,p.id)+'号').join('、') : '无（独狼）'}
-      </div>
-      <div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:8px">选择要击杀的玩家</div>
-      <div class="target-grid">`;
+      h += `<div style="text-align:center;font-size:13px;color:#e07bff;margin-bottom:8px">队友：${others.length ? others.map(p => pNum(r,p.id)+'号').join('、') : '无'}</div>
+            <div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:8px">选择要击杀的玩家</div><div class="target-grid">`;
       r.players.filter(p => p.alive && p.id !== me.id).forEach(p => {
-        const sel = g.wolfVotes[me.id] === p.id ? ' selected' : '';
-        h += `<button class="tbtn${sel}" data-action="wolfKill" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`;
+        h += `<button class="tbtn ${g.wolfVotes[me.id] === p.id ? 'selected' : ''}" data-action="wolfKill" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`;
       });
       h += `</div>`;
     }
-  }
-  else if (g.step === 'night_seer'){
+  } else if (g.step === 'night_seer'){
     if (me.alive && me.role === 'seer'){
       const chk = g.seerChecks && g.seerChecks[me.id];
-      if (chk){
-        const tp = pById(r, chk.target);
-        h += `<div style="text-align:center;padding:16px">
-          <div style="font-size:14px;color:#8b93bb;margin-bottom:10px">查验结果</div>
-          <div style="font-size:22px;font-weight:800;color:${chk.isWolf ? '#e74c3c' : '#27ae60'}">
-            ${pNum(r, chk.target)}号 ${esc(tp ? tp.name : '')} 是 ${chk.isWolf ? '狼人' : '好人'}
-          </div>
-          <div style="font-size:12px;color:#6b7290;margin-top:10px">等待其他玩家行动…</div>
-        </div>`;
-      } else {
-        h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:8px">选择要查验的玩家</div>
-              <div class="target-grid">`;
-        r.players.filter(p => p.alive && p.id !== me.id).forEach(p => {
-          h += `<button class="tbtn" data-action="seerCheck" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`;
-        });
+      if (chk) h += `<div style="text-align:center;padding:16px"><div style="font-size:14px;color:#8b93bb;margin-bottom:10px">查验结果</div><div style="font-size:22px;font-weight:800;color:${chk.isWolf ? '#e74c3c' : '#27ae60'}">${pNum(r, chk.target)}号 是 ${chk.isWolf ? '狼人' : '好人'}</div></div>`;
+      else {
+        h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:8px">选择要查验的玩家</div><div class="target-grid">`;
+        r.players.filter(p => p.alive && p.id !== me.id).forEach(p => { h += `<button class="tbtn" data-action="seerCheck" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
         h += `</div>`;
       }
-    } else {
-      h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:20px">请闭眼…</div>`;
-    }
-  }
-  else if (g.step === 'night_witch'){
+    } else h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:20px">请闭眼…</div>`;
+  } else if (g.step === 'night_witch'){
     if (me.alive && me.role === 'witch'){
-      const voteVals = Object.values(g.wolfVotes || {});
-      let killTarget = null;
-      if (voteVals.length){
-        const cnt = {};
-        voteVals.forEach(v => cnt[v] = (cnt[v] || 0) + 1);
-        let best = 0;
-        for (const k in cnt) if (cnt[k] > best){ best = cnt[k]; killTarget = k; }
-      }
-      if (g.witchDone){
-        h += `<div style="text-align:center;padding:16px;color:#8b93bb;font-size:14px">已行动，请闭眼…</div>`;
-      } else {
-        h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:10px">
-          解药：${g.witchHealUsed ? '已用完' : '可用'} ｜ 毒药：${g.witchPoisonUsed ? '已用完' : '可用'}
-        </div>`;
+      const voteVals = Object.values(g.wolfVotes || {}); let killTarget = null;
+      if (voteVals.length){ const cnt = {}; voteVals.forEach(v => cnt[v] = (cnt[v] || 0) + 1); let best = 0; for (const k in cnt) if (cnt[k] > best){ best = cnt[k]; killTarget = k; } }
+      if (g.witchDone) h += `<div style="text-align:center;padding:16px;color:#8b93bb;font-size:14px">已行动…</div>`;
+      else {
+        h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:10px">解药：${g.witchHealUsed ? '已用完' : '可用'} ｜ 毒药：${g.witchPoisonUsed ? '已用完' : '可用'}</div>`;
         if (!g.witchHealUsed && killTarget){
-          const kp = pById(r, killTarget);
-          const isSelf = killTarget === me.id;
-          h += `<div style="text-align:center;margin:10px 0;font-size:15px;color:#e74c3c;font-weight:700">
-            今晚 ${pNum(r, killTarget)}号 ${esc(kp ? kp.name : '')} 被狼人击杀
-          </div>`;
-          if (isSelf){
-            h += `<div style="text-align:center;font-size:12px;color:#f39c12;margin-bottom:8px">（你不能自救）</div>`;
-          } else {
-            h += `<div class="btnrow"><button class="good" data-action="witchHeal">使用解药救他</button></div>`;
-          }
-        } else if (!g.witchHealUsed && !killTarget){
-          h += `<div style="text-align:center;color:#8b93bb;font-size:13px;margin:10px 0">今晚是平安夜</div>`;
-        }
+          const kp = pById(r, killTarget), isSelf = killTarget === me.id;
+          h += `<div style="text-align:center;margin:10px 0;font-size:15px;color:#e74c3c;font-weight:700">今晚 ${pNum(r, killTarget)}号 被狼人击杀</div>`;
+          if (isSelf) h += `<div style="text-align:center;font-size:12px;color:#f39c12;margin-bottom:8px">（不能自救）</div>`;
+          else h += `<div class="btnrow"><button class="good" data-action="witchHeal">使用解药救他</button></div>`;
+        } else if (!g.witchHealUsed && !killTarget) h += `<div style="text-align:center;color:#8b93bb;font-size:13px;margin:10px 0">今晚是平安夜</div>`;
         if (!g.witchPoisonUsed){
-          h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin:14px 0 8px">或使用毒药毒杀一名玩家</div>
-                <div class="target-grid">`;
-          r.players.filter(p => p.alive && p.id !== me.id).forEach(p => {
-            h += `<button class="tbtn" data-action="witchPoison" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`;
-          });
+          h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin:14px 0 8px">或使用毒药毒杀一名玩家</div><div class="target-grid">`;
+          r.players.filter(p => p.alive && p.id !== me.id).forEach(p => { h += `<button class="tbtn" data-action="witchPoison" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
           h += `</div>`;
         }
         h += `<div class="btnrow"><button data-action="witchSkip">不使用药水</button></div>`;
       }
-    } else {
-      h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:20px">请闭眼…</div>`;
-    }
-  }
-  else if (g.step === 'night_guard'){
+    } else h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:20px">请闭眼…</div>`;
+  } else if (g.step === 'night_guard'){
     if (me.alive && me.role === 'guard'){
-      if (g.guardDone){
-        h += `<div style="text-align:center;padding:16px;color:#8b93bb;font-size:14px">已守护，请闭眼…</div>`;
-      } else {
-        h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:8px">选择要守护的玩家</div>
-              <div class="target-grid">`;
-        r.players.filter(p => p.alive).forEach(p => {
-          h += `<button class="tbtn" data-action="guardAction" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`;
-        });
+      if (g.guardDone) h += `<div style="text-align:center;padding:16px;color:#8b93bb;font-size:14px">已守护…</div>`;
+      else {
+        h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:8px">选择要守护的玩家</div><div class="target-grid">`;
+        r.players.filter(p => p.alive).forEach(p => { h += `<button class="tbtn" data-action="guardAction" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
         h += `</div>`;
       }
-    } else {
-      h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:20px">请闭眼…</div>`;
-    }
-  }
-  else if (g.step === 'night_end' || g.step === 'transition'){
-    h += `<div style="text-align:center;color:#8b93bb;font-size:14px;padding:16px">请稍候…</div>`;
-  }
+    } else h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:20px">请闭眼…</div>`;
+  } else if (g.step === 'night_end' || g.step === 'transition') h += `<div style="text-align:center;color:#8b93bb;font-size:14px;padding:16px">请稍候…</div>`;
   else if (g.step === 'sheriff_signup'){
-    if (!me.alive){
-      h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:16px">你已出局</div>`;
-    } else {
+    if (!me.alive) h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:16px">你已出局</div>`;
+    else {
       const signed = g.candidates.includes(me.id);
-      h += `<div style="text-align:center;margin:10px 0">
-        <div style="font-size:13px;color:#8b93bb;margin-bottom:12px">是否上警竞选警长？</div>
-        <button class="${signed ? 'good' : 'primary'}" data-action="signup" style="font-size:16px;padding:14px 36px">
-          ${signed ? '✓ 已上警' : '点亮按钮 · 上警'}
-        </button>
-      </div>`;
+      h += `<div style="text-align:center;margin:10px 0"><div style="font-size:13px;color:#8b93bb;margin-bottom:12px">是否上警竞选警长？</div>
+            <button class="${signed ? 'good' : 'primary'}" data-action="signup" style="font-size:16px;padding:14px 36px">${signed ? '✓ 已上警' : '点亮按钮 · 上警'}</button></div>`;
     }
-    h += `<div style="text-align:center;font-size:12px;color:#6b7290;margin-top:10px">
-      当前上警：${g.candidates.length ? g.candidates.map(id => pNum(r,id)+'号').join('、') : '暂无'}
-    </div>`;
-  }
-  else if (g.step === 'sheriff_withdraw'){
-    const isCand = g.candidates.includes(me.id);
-    const withdrew = g.withdrawn.includes(me.id);
-    if (isCand && !withdrew){
-      h += `<div class="btnrow" style="margin-top:20px">
-        <button class="danger" data-action="withdraw" style="font-size:16px;padding:14px 40px">退 水</button>
-      </div>`;
-    } else if (withdrew){
-      h += `<div style="text-align:center;color:#f39c12;font-size:15px;padding:16px">你已退水</div>`;
-    } else {
-      h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:16px">等待退水时间结束…</div>`;
-    }
-  }
-  else if (g.step === 'sheriff_vote'){
-    if (!me.alive){
-      h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:16px">你已出局</div>`;
-    } else if (g.candidates.includes(me.id)){
-      h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:16px">你是上警玩家，不能投票</div>`;
-    } else {
-      const remain = g.candidates.filter(id => !g.withdrawn.includes(id));
-      const voted = g.sheriffVotes[me.id];
-      h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:8px">
-        ${voted ? '你已投票' : '投出你的一票'}
-      </div>
-      <div class="target-grid">`;
-      remain.forEach(id => {
-        const p = pById(r, id);
-        if (!p) return;
-        const sel = voted === id ? ' selected' : '';
-        h += `<button class="tbtn${sel}" data-action="sheriffVote" data-target="${id}">${pNum(r,id)}号<br>${esc(p.name)}</button>`;
-      });
+    h += `<div style="text-align:center;font-size:12px;color:#6b7290;margin-top:10px">当前上警：${g.candidates.length ? g.candidates.map(id => pNum(r,id)+'号').join('、') : '暂无'}</div>`;
+  } else if (g.step === 'sheriff_withdraw'){
+    const isCand = g.candidates.includes(me.id), withdrew = g.withdrawn.includes(me.id);
+    if (isCand && !withdrew) h += `<div class="btnrow" style="margin-top:20px"><button class="danger" data-action="withdraw" style="font-size:16px;padding:14px 40px">退 水</button></div>`;
+    else if (withdrew) h += `<div style="text-align:center;color:#f39c12;font-size:15px;padding:16px">你已退水</div>`;
+    else h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:16px">等待退水时间结束…</div>`;
+  } else if (g.step === 'sheriff_vote'){
+    if (!me.alive) h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:16px">你已出局</div>`;
+    else if (g.candidates.includes(me.id)) h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:16px">你是上警玩家，不能投票</div>`;
+    else {
+      const remain = g.candidates.filter(id => !g.withdrawn.includes(id)), voted = g.sheriffVotes[me.id];
+      h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:8px">${voted ? '你已投票' : '投出你的一票'}</div><div class="target-grid">`;
+      remain.forEach(id => { const p = pById(r, id); if(p) h += `<button class="tbtn ${voted === id ? 'selected' : ''}" data-action="sheriffVote" data-target="${id}">${pNum(r,id)}号<br>${esc(p.name)}</button>`; });
       h += `</div>`;
     }
-  }
-  else if (g.step === 'sheriff_result' || g.step === 'announce' || g.step === 'day_vote_result'){
-    h += `<div style="text-align:center;padding:14px;font-size:15px;color:#b9c0e6">
-      ${esc(g.announce || '')}
-    </div>`;
-  }
+  } else if (g.step === 'sheriff_result' || g.step === 'announce' || g.step === 'day_vote_result') h += `<div style="text-align:center;padding:14px;font-size:15px;color:#b9c0e6">${esc(g.announce || '')}</div>`;
   else if (g.step === 'sheriff_order'){
-    if (g.sheriff === me.id){
-      h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:14px">请选择发言顺序</div>
-        <div class="btnrow">
-          <button class="primary" data-action="sheriffOrder" data-mode="prev">从我上一个存活玩家开始（逆序）</button>
-          <button class="primary" data-action="sheriffOrder" data-mode="next">从我下一个存活玩家开始（顺序）</button>
-        </div>`;
-    } else {
-      h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:16px">等待警长选择发言顺序…</div>`;
-    }
-  }
-  else if (g.step === 'speech'){
-    const curId = g.speakList[g.speakIdx];
-    const curP = pById(r, curId);
-    const isMe = curId === me.id;
-    const kindTxt = g.speakKind === 'lastwords' ? '发表遗言' :
-                    g.speakKind === 'sheriff' ? '警上发言' : '发言';
-    h += `<div style="text-align:center;padding:14px">
-      <div style="font-size:20px;font-weight:800;color:#f1c40f;margin-bottom:6px">
-        ${curP ? pNum(r, curId) + ' 号 · ' + esc(curP.name) : ''}
-      </div>
-      <div style="font-size:14px;color:#8b93bb">正在${kindTxt}</div>`;
-    if (isMe){
-      h += `<div class="btnrow" style="margin-top:20px">
-        <button class="primary" data-action="endSpeech" style="font-size:16px;padding:14px 40px">结束发言</button>
-      </div>`;
-    }
-    h += `</div>
-    <div style="text-align:center;font-size:12px;color:#6b7290;margin-top:8px">
-      第 ${g.speakIdx + 1} / ${g.speakList.length} 位
-    </div>`;
-  }
-  else if (g.step === 'day_vote'){
-    if (!me.alive){
-      h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:16px">你已出局，无法投票</div>`;
-    } else {
+    if (g.sheriff === me.id) h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:14px">请选择发言顺序</div><div class="btnrow"><button class="primary" data-action="sheriffOrder" data-mode="prev">从上个存活玩家开始（逆序）</button><button class="primary" data-action="sheriffOrder" data-mode="next">从下个存活玩家开始（顺序）</button></div>`;
+    else h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:16px">等待警长选择发言顺序…</div>`;
+  } else if (g.step === 'speech'){
+    const curId = g.speakList[g.speakIdx], curP = pById(r, curId), isMe = curId === me.id;
+    const kindTxt = g.speakKind === 'lastwords' ? '发表遗言' : g.speakKind === 'sheriff' ? '警上发言' : '发言';
+    h += `<div style="text-align:center;padding:14px"><div style="font-size:20px;font-weight:800;color:#f1c40f;margin-bottom:6px">${curP ? pNum(r, curId) + ' 号 · ' + esc(curP.name) : ''}</div><div style="font-size:14px;color:#8b93bb">正在${kindTxt}</div>`;
+    if (isMe) h += `<div class="btnrow" style="margin-top:20px"><button class="primary" data-action="endSpeech" style="font-size:16px;padding:14px 40px">结束发言</button></div>`;
+    h += `</div><div style="text-align:center;font-size:12px;color:#6b7290;margin-top:8px">第 ${g.speakIdx + 1} / ${g.speakList.length} 位</div>`;
+  } else if (g.step === 'day_vote'){
+    if (!me.alive) h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:16px">你已出局，无法投票</div>`;
+    else {
       const voted = g.dayVotes[me.id];
-      h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:8px">
-        ${voted ? '你已投票' : '投票放逐一名玩家'}${me.isSheriff ? '（警长 1.5 票）' : ''}
-      </div>
-      <div class="target-grid">`;
-      r.players.filter(p => p.alive && p.id !== me.id).forEach(p => {
-        const sel = voted === p.id ? ' selected' : '';
-        h += `<button class="tbtn${sel}" data-action="dayVote" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`;
-      });
+      h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:8px">${voted ? '你已投票' : '投票放逐一名玩家'}${me.isSheriff ? '（警长 1.5 票）' : ''}</div><div class="target-grid">`;
+      r.players.filter(p => p.alive && p.id !== me.id).forEach(p => { h += `<button class="tbtn ${voted === p.id ? 'selected' : ''}" data-action="dayVote" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
       h += `</div>`;
     }
-  }
-  else if (g.step === 'wolfking_shoot'){
+  } else if (g.step === 'wolfking_shoot'){
     if (g.hunterId === me.id){
-      h += `<div style="text-align:center;font-size:13px;color:#e74c3c;margin-bottom:10px">
-        你已死亡，可以选择一名玩家开枪带走
-      </div>
-      <div class="target-grid">`;
-      r.players.filter(p => p.alive).forEach(p => {
-        const sel = g.hunterShot === p.id ? ' selected' : '';
-        h += `<button class="tbtn${sel}" data-action="wolfKingShoot" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`;
-      });
-      h += `</div>
-      <div class="btnrow"><button data-action="wolfKingShoot" data-target="">放弃开枪</button></div>`;
-    } else {
-      h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:16px">等待狼王开枪…</div>`;
-    }
+      h += `<div style="text-align:center;font-size:13px;color:#e74c3c;margin-bottom:10px">你已死亡，可以选择一名玩家开枪带走</div><div class="target-grid">`;
+      r.players.filter(p => p.alive).forEach(p => { h += `<button class="tbtn ${g.hunterShot === p.id ? 'selected' : ''}" data-action="wolfKingShoot" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
+      h += `</div><div class="btnrow"><button data-action="wolfKingShoot" data-target="">放弃开枪</button></div>`;
+    } else h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:16px">等待狼王开枪…</div>`;
   }
   return h;
 }
 
 function buildGameOver(r, g, me){
   const good = g.winner === 'good';
-  const isRoomHost = me.id === 'host';
-  let h = `<div class="panel">
-    <div class="winner-banner ${good ? 'win-good' : 'win-wolf'}">
-      ${good ? '🎉 好人阵营胜利' : '🐺 狼人阵营胜利'}
-    </div>
-    <h2>全部身份</h2>
-    <div class="plist">`;
+  let h = `<div class="panel"><div class="winner-banner ${good ? 'win-good' : 'win-wolf'}">${good ? '🎉 好人阵营胜利' : '🐺 狼人阵营胜利'}</div><h2>全部身份</h2><div class="plist">`;
   r.players.forEach((p, i) => {
     const def = ROLE_DEF[p.role];
-    h += `<div class="pchip" style="${p.alive ? '' : 'opacity:.45'}">
-      ${i+1}号 · ${esc(p.name)} · <b style="color:${def && def.camp === 'wolf' ? '#e74c3c' : '#27ae60'}">${def ? def.name : '?'}</b>
-      ${p.alive ? ' 🟢' : ' ⚰️'}
-    </div>`;
+    h += `<div class="pchip" style="${p.alive ? '' : 'opacity:.45'}">${i+1}号 · ${esc(p.name)} · <b style="color:${def && def.camp === 'wolf' ? '#e74c3c' : '#27ae60'}">${def ? def.name : '?'}</b> ${p.alive ? ' 🟢' : ' ⚰️'}</div>`;
   });
   h += `</div>`;
-  if (isRoomHost){
-    h += `<div class="btnrow" style="margin-top:20px">
-      <button class="primary" data-action="backLobby">返回房间</button>
-    </div>`;
-  } else {
-    h += `<div style="text-align:center;color:#6b7290;font-size:13px;margin-top:16px">等待房主返回房间…</div>`;
-  }
+  if (myId === 'host') h += `<div class="btnrow" style="margin-top:20px"><button class="primary" data-action="backLobby">返回房间</button></div>`;
+  else h += `<div style="text-align:center;color:#6b7290;font-size:13px;margin-top:16px">等待房主返回房间…</div>`;
   h += `</div>`;
   return h;
 }
 
-/* ============================================================
-   语音触发
-   ============================================================ */
 function handleVoice(r, g){
   const baseKey = `${r.id}_${g.stepSeq}`;
   if (g.announce) sayOnce(baseKey, g.announce);
-
   if (g.deadline && g.duration > 0){
-    const off = isHost ? 0 : clockOffset;
-    const remain = g.deadline - (now() + off);
+    const off = isHost ? 0 : clockOffset, remain = g.deadline - (now() + off);
     if (remain > 0){
-      if (g.step === 'speech' && g.duration > 25000 && remain <= 20000)
-        sayOnce(baseKey + '_20', '您还有20秒钟时间');
-      if (g.step.startsWith('night_') && g.duration > 20000 && remain <= 15000)
-        sayOnce(baseKey + '_15', '您还有15秒考虑时间');
+      if (g.step === 'speech' && g.duration > 25000 && remain <= 20000) sayOnce(baseKey + '_20', '您还有20秒钟时间');
+      if (g.step.startsWith('night_') && g.duration > 20000 && remain <= 15000) sayOnce(baseKey + '_15', '您还有15秒考虑时间');
     }
   }
 }
 
-/* ============================================================
-   点击事件
-   ============================================================ */
 function sendAction(type, payload){
   if (isHost){
-    // 房主自己处理
     const fakeConn = { peer:'host', send:()=>{} };
-    const act = Object.assign({ type }, payload || {});
-    handleAction(fakeConn, act);
+    handleAction(fakeConn, Object.assign({ type }, payload || {}));
   } else if (hostConn && hostConn.open){
     hostConn.send({ type:'action', action: Object.assign({ type }, payload || {}) });
   }
 }
 
+/* ================= 拖拽排序功能 ================= */
+function rebindDrag(){
+  const items = document.querySelectorAll('.order-item');
+  items.forEach(item => {
+    item.addEventListener('dragstart', e => {
+      draggedIdx = parseInt(item.dataset.idx, 10);
+      item.classList.add('dragging');
+      e.dataTransfer.effectAllowed = 'move';
+    });
+    item.addEventListener('dragend', () => {
+      item.classList.remove('dragging');
+      document.querySelectorAll('.order-item').forEach(el => el.classList.remove('drag-over'));
+    });
+    item.addEventListener('dragover', e => {
+      e.preventDefault();
+      if (parseInt(item.dataset.idx, 10) !== draggedIdx) item.classList.add('drag-over');
+    });
+    item.addEventListener('dragleave', () => item.classList.remove('drag-over'));
+    item.addEventListener('drop', e => {
+      e.preventDefault();
+      item.classList.remove('drag-over');
+      const targetIdx = parseInt(item.dataset.idx, 10);
+      if (draggedIdx === null || draggedIdx === targetIdx) return;
+      
+      const order = room.settings.nightOrder.slice();
+      const [moved] = order.splice(draggedIdx, 1);
+      order.splice(targetIdx, 0, moved);
+      sendAction('updateNightOrder', { order });
+      draggedIdx = null;
+    });
+  });
+}
+
+/* ================= 事件监听 ================= */
 document.addEventListener('click', e => {
   const el = e.target.closest('[data-action]');
   if (!el) return;
@@ -1752,41 +1068,26 @@ document.addEventListener('click', e => {
     case 'endSpeech':    sendAction('endSpeech'); break;
     case 'dayVote':      sendAction('dayVote', { target: el.dataset.target }); break;
     case 'wolfKingShoot':sendAction('wolfKingShoot', { target: el.dataset.target || null }); break;
-
+    case 'removeNight':  
+      if (!isHost) break;
+      sendAction('updateNightOrder', { order: room.settings.nightOrder.filter(s => s !== el.dataset.step) });
+      break;
+    case 'addNight':
+      if (!isHost) break;
+      if (!room.settings.nightOrder.includes(el.dataset.step)) {
+        sendAction('updateNightOrder', { order: [...room.settings.nightOrder, el.dataset.step] });
+      }
+      break;
     case 'rolePlus': {
       if (!isHost) break;
-      const role = el.dataset.role;
-      const cur = (room.settings.roleCounts && room.settings.roleCounts[role]) || 0;
-      sendAction('updateRoleCounts', { roleCounts: { [role]: cur + 1 } });
+      const cur = (room.settings.roleCounts && room.settings.roleCounts[el.dataset.role]) || 0;
+      sendAction('updateRoleCounts', { roleCounts: { [el.dataset.role]: cur + 1 } });
       break;
     }
     case 'roleMinus': {
       if (!isHost) break;
-      const role = el.dataset.role;
-      const cur = (room.settings.roleCounts && room.settings.roleCounts[role]) || 0;
-      sendAction('updateRoleCounts', { roleCounts: { [role]: Math.max(0, cur - 1) } });
-      break;
-    }
-    case 'moveNight': {
-      if (!isHost) break;
-      const order = (room.settings.nightOrder || defaultNightOrder()).slice();
-      const idx = Number(el.dataset.idx), dir = Number(el.dataset.dir), j = idx + dir;
-      if (j < 0 || j >= order.length) break;
-      [order[idx], order[j]] = [order[j], order[idx]];
-      sendAction('updateNightOrder', { order });
-      break;
-    }
-    case 'removeNight': {
-      if (!isHost) break;
-      const order = (room.settings.nightOrder || []).filter(s => s !== el.dataset.step);
-      sendAction('updateNightOrder', { order });
-      break;
-    }
-    case 'addNight': {
-      if (!isHost) break;
-      const order = (room.settings.nightOrder || []).slice();
-      if (!order.includes(el.dataset.step)) order.push(el.dataset.step);
-      sendAction('updateNightOrder', { order });
+      const cur = (room.settings.roleCounts && room.settings.roleCounts[el.dataset.role]) || 0;
+      sendAction('updateRoleCounts', { roleCounts: { [el.dataset.role]: Math.max(0, cur - 1) } });
       break;
     }
   }
@@ -1807,13 +1108,11 @@ document.addEventListener('input', e => {
   }
 });
 
-/* 语音开关 */
 $('#btnVoice').addEventListener('click', () => {
   voiceOn = !voiceOn;
   $('#btnVoice').textContent = voiceOn ? '🔊 语音开' : '🔇 语音关';
   if (!voiceOn && window.speechSynthesis) window.speechSynthesis.cancel();
 });
-
 $('#btnEnter').addEventListener('click', enterRoom);
 $('#inName').addEventListener('keydown', e => { if (e.key === 'Enter') $('#inRoom').focus(); });
 $('#inRoom').addEventListener('keydown', e => { if (e.key === 'Enter') enterRoom(); });
