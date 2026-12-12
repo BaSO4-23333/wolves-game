@@ -107,17 +107,16 @@ main{flex:1;display:flex;overflow:hidden;gap:12px;padding:12px}
 .total-line{font-size:12px;color:#8b93bb;margin:8px 0 4px;text-align:right}
 .total-line.warn{color:#e74c3c}
 
-/* 拖拽排序样式 */
+/* 顺序调整样式 */
 .order-item{display:flex;align-items:center;gap:8px;
   background:rgba(45,52,82,.7);border-radius:8px;padding:8px 10px;margin-bottom:6px;
   border: 1px solid transparent; transition: .2s}
-.order-item.dragging{opacity: 0.5; border-color: #6d5cff}
-.order-item.drag-over{border-top: 2px solid #6d5cff}
-.order-item .ord-name{flex:1;font-size:13px;color:#c9cfe8;user-select:none}
-.drag-handle{cursor:grab;color:#8b93bb;font-size:20px;padding:0 10px;user-select:none}
-.drag-handle:active{cursor:grabbing}
-.order-item button{padding:2px 9px;font-size:12px}
-.order-empty{font-size:12px;color:#6b7290;text-align:center;padding:8px}
+.order-item .ord-name{flex:1;font-size:13px;color:#c9cfe8}
+.order-item button{padding:2px 8px;font-size:14px; background:transparent; color:#8b93bb;}
+.order-item button:hover{color:#fff; background:rgba(255,255,255,0.1);}
+.order-item .drag-handle{cursor:pointer; font-size:16px; color:#8b93bb; padding:0 8px;}
+.order-item .drag-handle:hover{color:#fff;}
+.order-item .del-btn:hover{color:#e74c3c;}
 
 input[type=text]{padding:9px 12px;border-radius:8px;border:1px solid rgba(120,130,200,.3);
   background:rgba(10,12,22,.7);color:#e8eaf4;font-size:14px;outline:none;font-family:inherit}
@@ -194,7 +193,6 @@ let clientConns = new Map(), clockOffset = 0, connected = false;
 let voiceOn = true;
 const spoken = new Set();
 let lastLeft = '', lastRight = '', lastCenter = '';
-let draggedIdx = null;
 
 const ROLE_DEF = {
   seer:     { name:'预言家', camp:'good', god:true,  night:'night_seer'   },
@@ -373,7 +371,6 @@ function handleAction(conn, action){
       if (!isRoomHost || room.stage !== 'lobby') break;
       const s = action.settings || {};
       
-      // 核心优化：处理房间容量变动时的角色自动联动
       if (typeof s.maxPlayers === 'number') {
         const oldMax = room.settings.maxPlayers;
         const newMax = clamp(s.maxPlayers, Math.max(room.players.length, 3), 18);
@@ -382,7 +379,6 @@ function handleAction(conn, action){
           room.settings.roleCounts.villager = Math.max(0, (room.settings.roleCounts.villager || 0) + diff);
           room.settings.maxPlayers = newMax;
           
-          // 如果村民不够扣了，强制清空超编玩家的选择
           const totalNow = ROLE_LIST.reduce((a,k) => a + (room.settings.roleCounts[k] || 0), 0);
           if (totalNow > newMax) {
             ROLE_LIST.forEach(r => {
@@ -394,7 +390,6 @@ function handleAction(conn, action){
         }
       }
       
-      // 处理其他数值设置
       for (const k in s){
         if (k !== 'maxPlayers' && typeof s[k] === 'number') {
           room.settings[k] = clamp(s[k], 30, 600);
@@ -408,7 +403,6 @@ function handleAction(conn, action){
       for (const r in rc){
         room.settings.roleCounts[r] = clamp(rc[r], 0, 18);
       }
-      // 保证修改后总数不超过房间容量
       let total = ROLE_LIST.reduce((a,k) => a + (room.settings.roleCounts[k] || 0), 0);
       if (total > room.settings.maxPlayers) {
         room.settings.roleCounts.villager = Math.max(0, (room.settings.roleCounts.villager || 0) - (total - room.settings.maxPlayers));
@@ -792,7 +786,7 @@ function renderGame(){
   if (rh !== lastRight){ $('#colRight').innerHTML = rh; lastRight = rh; }
 
   let html = !me ? '' : (r.stage === 'lobby' || !g ? buildLobby(r, me) : (g.winner ? buildGameOver(r, g, me) : buildPlaying(r, g, me)));
-  if (html !== lastCenter){ $('#center').innerHTML = html; lastCenter = html; rebindDrag(); }
+  if (html !== lastCenter){ $('#center').innerHTML = html; lastCenter = html; }
   if (g && !g.winner) handleVoice(r, g);
 }
 
@@ -850,15 +844,15 @@ function buildLobby(r, me){
   });
   h += `<div class="total-line ${total !== s.maxPlayers ? 'warn' : ''}">角色总数 ${total} / 房间容量 ${s.maxPlayers}</div></div>`;
 
-  h += `<div class="panel"><h2>🌙 夜晚行动顺序 ${isHost ? '' : '<span style="font-size:12px;color:#6b7290">（拖拽三横杠排序）</span>'}</h2>`;
+  h += `<div class="panel"><h2>🌙 夜晚行动顺序 ${isHost ? '' : '<span style="font-size:12px;color:#6b7290">（仅房主可调）</span>'}</h2>`;
   const order = s.nightOrder || defaultNightOrder();
   if (!order.length) h += `<div class="order-empty">没有步骤</div>`;
   else {
     order.forEach((step, i) => {
-      h += `<div class="order-item" draggable="${isHost}" data-idx="${i}">
+      h += `<div class="order-item">
         <span class="ord-name">${i+1}. ${NIGHT_NAME[step] || step}</span>
-        ${isHost ? `<span class="drag-handle" title="按住拖动排序">≡</span>` : ''}
-        ${isHost ? `<button data-action="removeNight" data-step="${step}">✕</button>` : ''}
+        ${isHost ? `<button class="drag-handle" data-action="moveUp" data-idx="${i}" title="上移">≡</button>` : ''}
+        ${isHost ? `<button class="del-btn" data-action="removeNight" data-step="${step}">✕</button>` : ''}
       </div>`;
     });
   }
@@ -1041,39 +1035,6 @@ function sendAction(type, payload){
   }
 }
 
-/* ================= 拖拽排序功能 ================= */
-function rebindDrag(){
-  const items = document.querySelectorAll('.order-item');
-  items.forEach(item => {
-    item.addEventListener('dragstart', e => {
-      draggedIdx = parseInt(item.dataset.idx, 10);
-      item.classList.add('dragging');
-      e.dataTransfer.effectAllowed = 'move';
-    });
-    item.addEventListener('dragend', () => {
-      item.classList.remove('dragging');
-      document.querySelectorAll('.order-item').forEach(el => el.classList.remove('drag-over'));
-    });
-    item.addEventListener('dragover', e => {
-      e.preventDefault();
-      if (parseInt(item.dataset.idx, 10) !== draggedIdx) item.classList.add('drag-over');
-    });
-    item.addEventListener('dragleave', () => item.classList.remove('drag-over'));
-    item.addEventListener('drop', e => {
-      e.preventDefault();
-      item.classList.remove('drag-over');
-      const targetIdx = parseInt(item.dataset.idx, 10);
-      if (draggedIdx === null || draggedIdx === targetIdx) return;
-      
-      const order = room.settings.nightOrder.slice();
-      const [moved] = order.splice(draggedIdx, 1);
-      order.splice(targetIdx, 0, moved);
-      sendAction('updateNightOrder', { order });
-      draggedIdx = null;
-    });
-  });
-}
-
 /* ================= 事件监听 ================= */
 document.addEventListener('click', e => {
   const el = e.target.closest('[data-action]');
@@ -1097,6 +1058,16 @@ document.addEventListener('click', e => {
     case 'endSpeech':    sendAction('endSpeech'); break;
     case 'dayVote':      sendAction('dayVote', { target: el.dataset.target }); break;
     case 'wolfKingShoot':sendAction('wolfKingShoot', { target: el.dataset.target || null }); break;
+    
+    case 'moveUp':
+      if (!isHost) break;
+      const idx = Number(el.dataset.idx);
+      if (idx > 0) {
+        const order = room.settings.nightOrder.slice();
+        [order[idx-1], order[idx]] = [order[idx], order[idx-1]];
+        sendAction('updateNightOrder', { order });
+      }
+      break;
     case 'removeNight':  
       if (!isHost) break;
       sendAction('updateNightOrder', { order: room.settings.nightOrder.filter(s => s !== el.dataset.step) });
