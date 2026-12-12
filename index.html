@@ -114,9 +114,21 @@ main{flex:1;display:flex;overflow:hidden;gap:12px;padding:12px}
 .order-item .ord-name{flex:1;font-size:13px;color:#c9cfe8}
 .order-item button{padding:2px 8px;font-size:14px; background:transparent; color:#8b93bb;}
 .order-item button:hover{color:#fff; background:rgba(255,255,255,0.1);}
-.order-item .drag-handle{cursor:pointer; font-size:16px; color:#8b93bb; padding:0 8px;}
+.order-item .drag-handle{cursor:pointer; font-size:15px; color:#8b93bb; padding:0 8px;}
 .order-item .drag-handle:hover{color:#fff;}
+.order-item .drag-handle:disabled{opacity:.25; cursor:not-allowed; color:#8b93bb;}
 .order-item .del-btn:hover{color:#e74c3c;}
+
+/* 房间容量调节控件 */
+.cap-row{gap:10px}
+.cap-row button{padding:3px 12px;font-size:16px;line-height:1.3}
+.cap-input{width:74px;text-align:center;padding:6px 4px;border-radius:8px;
+  border:1px solid rgba(120,130,200,.35);background:rgba(10,12,22,.7);
+  color:#f1c40f;font-size:15px;font-weight:700;outline:none;font-family:inherit;
+  -moz-appearance:textfield}
+.cap-input:focus{border-color:#6d5cff;box-shadow:0 0 0 3px rgba(109,92,255,.15)}
+.cap-input::-webkit-outer-spin-button,.cap-input::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
+.hint-line{font-size:11px;color:#6b7290;margin-top:8px;line-height:1.6}
 
 input[type=text]{padding:9px 12px;border-radius:8px;border:1px solid rgba(120,130,200,.3);
   background:rgba(10,12,22,.7);color:#e8eaf4;font-size:14px;outline:none;font-family:inherit}
@@ -349,6 +361,7 @@ function broadcastState(){
   if (!isHost || !room) return;
   const msg = { type:'state', room, serverNow: now() };
   clientConns.forEach(conn => { try{conn.send(msg);}catch(e){} });
+  renderGame();   // 关键修复：房主自己的界面也要刷新，否则调完人数/顺序看不到变化
 }
 
 function handleAction(conn, action){
@@ -370,26 +383,28 @@ function handleAction(conn, action){
     case 'updateSettings': {
       if (!isRoomHost || room.stage !== 'lobby') break;
       const s = action.settings || {};
-      
+
       if (typeof s.maxPlayers === 'number') {
         const oldMax = room.settings.maxPlayers;
-        const newMax = clamp(s.maxPlayers, Math.max(room.players.length, 3), 18);
-        if (newMax !== oldMax) {
+        // 人数改为可自由调整：下限只受“已在房间的玩家数”和 3 限制，上限 18
+        const minAllowed = Math.max(room.players.length, 3);
+        const newMax = clamp(Math.round(s.maxPlayers), minAllowed, 18);
+        const totalBefore = roleTotal(room.settings);
+        room.settings.maxPlayers = newMax;
+
+        // 只有原本“角色总数 == 房间容量”时，才同步村民数量，避免改动被悄悄抵消
+        if (newMax !== oldMax && totalBefore === oldMax){
           const diff = newMax - oldMax;
-          room.settings.roleCounts.villager = Math.max(0, (room.settings.roleCounts.villager || 0) + diff);
-          room.settings.maxPlayers = newMax;
-          
-          const totalNow = ROLE_LIST.reduce((a,k) => a + (room.settings.roleCounts[k] || 0), 0);
-          if (totalNow > newMax) {
-            ROLE_LIST.forEach(r => {
-              const limit = room.settings.roleCounts[r] || 0;
-              const chosen = room.players.filter(x => x.role === r);
-              if (chosen.length > limit) chosen.slice(limit).forEach(x => x.role = null);
-            });
+          const v = (room.settings.roleCounts.villager || 0) + diff;
+          if (v >= 0) room.settings.roleCounts.villager = v;
+          else {
+            room.settings.roleCounts.villager = 0;
+            trimRoleCounts(room.settings, -v, ['idiot','wolf','wolfking','guard','witch','seer']);
           }
         }
+        trimAssignedRoles(room);
       }
-      
+
       for (const k in s){
         if (k !== 'maxPlayers' && typeof s[k] === 'number') {
           room.settings[k] = clamp(s[k], 30, 600);
@@ -401,23 +416,20 @@ function handleAction(conn, action){
       if (!isRoomHost || room.stage !== 'lobby') break;
       const rc = action.roleCounts || {};
       for (const r in rc){
-        room.settings.roleCounts[r] = clamp(rc[r], 0, 18);
+        if (!ROLE_LIST.includes(r)) continue;
+        room.settings.roleCounts[r] = clamp(Math.round(rc[r]), 0, 18);
       }
-      let total = ROLE_LIST.reduce((a,k) => a + (room.settings.roleCounts[k] || 0), 0);
-      if (total > room.settings.maxPlayers) {
-        room.settings.roleCounts.villager = Math.max(0, (room.settings.roleCounts.villager || 0) - (total - room.settings.maxPlayers));
-      }
-      
-      ROLE_LIST.forEach(r => {
-        const limit = room.settings.roleCounts[r] || 0;
-        const chosen = room.players.filter(x => x.role === r);
-        if (chosen.length > limit) chosen.slice(limit).forEach(x => x.role = null);
-      });
+      // 关键修复：不再自动从村民里扣数抵消，否则点击“＋”会立刻被还原，看起来像改不了
+      trimAssignedRoles(room);
       break;
     }
     case 'updateNightOrder': {
       if (!isRoomHost || room.stage !== 'lobby') break;
-      room.settings.nightOrder = action.order;
+      const seen = [];
+      (action.order || []).forEach(st => {
+        if (NIGHT_STEPS.includes(st) && !seen.includes(st)) seen.push(st);
+      });
+      room.settings.nightOrder = seen;
       break;
     }
     case 'startGame': {
@@ -455,6 +467,30 @@ function handleAction(conn, action){
 const clamp = (v,a,b) => Math.max(a, Math.min(b, v));
 const pById = (r,id) => r.players.find(p => p.id === id);
 const pNum  = (r,id) => { const i = r.players.findIndex(p => p.id === id); return i < 0 ? '?' : i + 1; };
+
+/* ---- 角色配置辅助（配合可调节人数使用） ---- */
+function roleTotal(s){ return ROLE_LIST.reduce((a,k) => a + ((s.roleCounts[k] || 0)), 0); }
+// 在指定角色里按顺序扣减数量，用于缩小房间容量时腾出名额
+function trimRoleCounts(s, need, order){
+  for (const r of order){
+    if (need <= 0) break;
+    const cur = s.roleCounts[r] || 0;
+    if (cur <= 0) continue;
+    const cut = Math.min(cur, need);
+    s.roleCounts[r] = cur - cut;
+    need -= cut;
+  }
+  return need <= 0;
+}
+// 某角色名额被调低后，把超出的玩家选择清掉，避免“已选人数”卡住
+function trimAssignedRoles(r){
+  ROLE_LIST.forEach(role => {
+    const limit = r.settings.roleCounts[role] || 0;
+    const chosen = r.players.filter(x => x.role === role);
+    if (chosen.length > limit) chosen.slice(limit).forEach(x => { x.role = null; });
+  });
+}
+
 function aliveRole(r, step){ return r.players.filter(p => p.alive && p.role && ROLE_DEF[p.role] && ROLE_DEF[p.role].night === step); }
 function aliveWolves(r){ return r.players.filter(p => p.alive && p.role && ROLE_DEF[p.role] && ROLE_DEF[p.role].camp === 'wolf'); }
 function aliveGods(r){ return r.players.filter(p => p.alive && p.role && ROLE_DEF[p.role] && ROLE_DEF[p.role].camp === 'good' && ROLE_DEF[p.role].god); }
@@ -833,7 +869,15 @@ function buildLobby(r, me){
   h += `</div>`;
 
   h += `<div class="panel"><h2>🧩 玩家数量 &amp; 角色配置 ${isHost ? '' : '<span style="font-size:12px;color:#6b7290">（仅房主可调）</span>'}</h2>
-    <div class="setting-row"><label>房间容量</label><input type="range" min="3" max="18" step="1" value="${s.maxPlayers}" ${dis} data-action="setting" data-key="maxPlayers"><span class="val">${s.maxPlayers}人</span></div>`;
+    <div class="setting-row cap-row">
+      <label>房间容量</label>
+      <button ${dis} data-action="capMinus" title="减少人数">−</button>
+      <input type="number" class="cap-input" min="${Math.max(r.players.length,3)}" max="18" step="1" value="${s.maxPlayers}" ${dis} data-action="setting" data-key="maxPlayers">
+      <button ${dis} data-action="capPlus" title="增加人数">＋</button>
+      <span class="val">${s.maxPlayers}人</span>
+    </div>
+    <div class="total-line ${total !== s.maxPlayers ? 'warn' : ''}">角色总数 ${total} / 房间容量 ${s.maxPlayers}</div>
+    <h3>角色数量</h3>`;
   ROLE_LIST.forEach(role => {
     h += `<div class="role-cfg-row">
       <span class="rname">${ROLE_DEF[role].name}</span>
@@ -842,23 +886,25 @@ function buildLobby(r, me){
       <button ${dis} data-action="rolePlus" data-role="${role}">＋</button>
     </div>`;
   });
-  h += `<div class="total-line ${total !== s.maxPlayers ? 'warn' : ''}">角色总数 ${total} / 房间容量 ${s.maxPlayers}</div></div>`;
+  h += `<div class="hint-line">角色总数与房间容量不一致也能开局，多出的名额留空即可。</div></div>`;
 
   h += `<div class="panel"><h2>🌙 夜晚行动顺序 ${isHost ? '' : '<span style="font-size:12px;color:#6b7290">（仅房主可调）</span>'}</h2>`;
   const order = s.nightOrder || defaultNightOrder();
-  if (!order.length) h += `<div class="order-empty">没有步骤</div>`;
+  if (!order.length) h += `<div class="order-empty" style="color:#8b93bb;font-size:13px;padding:6px 0">当前没有任何夜晚步骤，请在下方添加</div>`;
   else {
     order.forEach((step, i) => {
       h += `<div class="order-item">
         <span class="ord-name">${i+1}. ${NIGHT_NAME[step] || step}</span>
-        ${isHost ? `<button class="drag-handle" data-action="moveUp" data-idx="${i}" title="上移">≡</button>` : ''}
+        ${isHost ? `<button class="drag-handle" data-action="moveUp" data-idx="${i}" title="上移" ${i===0?'disabled':''}>↑</button>` : ''}
+        ${isHost ? `<button class="drag-handle" data-action="moveDown" data-idx="${i}" title="下移" ${i===order.length-1?'disabled':''}>↓</button>` : ''}
         ${isHost ? `<button class="del-btn" data-action="removeNight" data-step="${step}">✕</button>` : ''}
       </div>`;
     });
   }
+  if (isHost) h += `<div class="btnrow" style="justify-content:flex-start;margin-top:10px"><button data-action="resetNightOrder" style="font-size:12px;padding:6px 12px">恢复默认顺序</button></div>`;
   const missing = NIGHT_STEPS.filter(st => !order.includes(st));
   if (missing.length){
-    h += `<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px">`;
+    h += `<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;align-items:center">`;
     missing.forEach(st => { h += `<button ${dis} data-action="addNight" data-step="${st}" style="font-size:12px;padding:6px 12px">+ ${NIGHT_NAME[st]}</button>`; });
     h += `</div>`;
   }
@@ -1059,25 +1105,52 @@ document.addEventListener('click', e => {
     case 'dayVote':      sendAction('dayVote', { target: el.dataset.target }); break;
     case 'wolfKingShoot':sendAction('wolfKingShoot', { target: el.dataset.target || null }); break;
     
-    case 'moveUp':
+    case 'moveUp': {
       if (!isHost) break;
       const idx = Number(el.dataset.idx);
-      if (idx > 0) {
-        const order = room.settings.nightOrder.slice();
+      const order = (room.settings.nightOrder || defaultNightOrder()).slice();
+      if (idx > 0 && idx < order.length){
         [order[idx-1], order[idx]] = [order[idx], order[idx-1]];
         sendAction('updateNightOrder', { order });
       }
       break;
-    case 'removeNight':  
+    }
+    case 'moveDown': {
       if (!isHost) break;
-      sendAction('updateNightOrder', { order: room.settings.nightOrder.filter(s => s !== el.dataset.step) });
-      break;
-    case 'addNight':
-      if (!isHost) break;
-      if (!room.settings.nightOrder.includes(el.dataset.step)) {
-        sendAction('updateNightOrder', { order: [...room.settings.nightOrder, el.dataset.step] });
+      const i2 = Number(el.dataset.idx);
+      const ord2 = (room.settings.nightOrder || defaultNightOrder()).slice();
+      if (i2 >= 0 && i2 < ord2.length - 1){
+        [ord2[i2+1], ord2[i2]] = [ord2[i2], ord2[i2+1]];
+        sendAction('updateNightOrder', { order: ord2 });
       }
       break;
+    }
+    case 'removeNight': {
+      if (!isHost) break;
+      const cur = room.settings.nightOrder || defaultNightOrder();
+      sendAction('updateNightOrder', { order: cur.filter(s => s !== el.dataset.step) });
+      break;
+    }
+    case 'addNight': {
+      if (!isHost) break;
+      const cur = room.settings.nightOrder || defaultNightOrder();
+      if (!cur.includes(el.dataset.step)) sendAction('updateNightOrder', { order: [...cur, el.dataset.step] });
+      break;
+    }
+    case 'resetNightOrder':
+      if (!isHost) break;
+      sendAction('updateNightOrder', { order: defaultNightOrder() });
+      break;
+    case 'capPlus': {
+      if (!isHost) break;
+      sendAction('updateSettings', { settings: { maxPlayers: (room.settings.maxPlayers || 9) + 1 } });
+      break;
+    }
+    case 'capMinus': {
+      if (!isHost) break;
+      sendAction('updateSettings', { settings: { maxPlayers: (room.settings.maxPlayers || 9) - 1 } });
+      break;
+    }
     case 'rolePlus': {
       if (!isHost) break;
       const cur = (room.settings.roleCounts && room.settings.roleCounts[el.dataset.role]) || 0;
@@ -1093,19 +1166,25 @@ document.addEventListener('click', e => {
   }
 });
 
+// 数值输入：拖动时即时显示，松开后提交
 document.addEventListener('change', e => {
   const el = e.target;
-  if (el.dataset && el.dataset.action === 'setting'){
-    if (!isHost) return;
-    sendAction('updateSettings', { settings: { [el.dataset.key]: Number(el.value) } });
+  if (!el.dataset || el.dataset.action !== 'setting') return;
+  if (!isHost) { renderGame(); return; }
+  let v = Number(el.value);
+  if (el.dataset.key === 'maxPlayers'){
+    if (!Number.isFinite(v)) { renderGame(); return; }
+    v = Math.round(v);
+    v = Math.max(Math.max(room.players.length, 3), Math.min(18, v));
+    el.value = v;
   }
+  sendAction('updateSettings', { settings: { [el.dataset.key]: v } });
 });
 document.addEventListener('input', e => {
   const el = e.target;
-  if (el.dataset && el.dataset.action === 'setting'){
-    const span = el.parentElement.querySelector('.val');
-    if (span) span.textContent = el.value + (el.dataset.key === 'maxPlayers' ? '人' : 's');
-  }
+  if (!el.dataset || el.dataset.action !== 'setting') return;
+  const span = el.parentElement.querySelector('.val');
+  if (span) span.textContent = el.value + (el.dataset.key === 'maxPlayers' ? '人' : 's');
 });
 
 $('#btnVoice').addEventListener('click', () => {
