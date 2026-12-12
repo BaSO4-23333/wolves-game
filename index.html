@@ -372,8 +372,33 @@ function handleAction(conn, action){
     case 'updateSettings': {
       if (!isRoomHost || room.stage !== 'lobby') break;
       const s = action.settings || {};
+      
+      // 核心优化：处理房间容量变动时的角色自动联动
+      if (typeof s.maxPlayers === 'number') {
+        const oldMax = room.settings.maxPlayers;
+        const newMax = clamp(s.maxPlayers, Math.max(room.players.length, 3), 18);
+        if (newMax !== oldMax) {
+          const diff = newMax - oldMax;
+          room.settings.roleCounts.villager = Math.max(0, (room.settings.roleCounts.villager || 0) + diff);
+          room.settings.maxPlayers = newMax;
+          
+          // 如果村民不够扣了，强制清空超编玩家的选择
+          const totalNow = ROLE_LIST.reduce((a,k) => a + (room.settings.roleCounts[k] || 0), 0);
+          if (totalNow > newMax) {
+            ROLE_LIST.forEach(r => {
+              const limit = room.settings.roleCounts[r] || 0;
+              const chosen = room.players.filter(x => x.role === r);
+              if (chosen.length > limit) chosen.slice(limit).forEach(x => x.role = null);
+            });
+          }
+        }
+      }
+      
+      // 处理其他数值设置
       for (const k in s){
-        if (typeof s[k] === 'number') room.settings[k] = clamp(s[k], k==='maxPlayers'?3:30, k==='maxPlayers'?18:600);
+        if (k !== 'maxPlayers' && typeof s[k] === 'number') {
+          room.settings[k] = clamp(s[k], 30, 600);
+        }
       }
       break;
     }
@@ -383,6 +408,12 @@ function handleAction(conn, action){
       for (const r in rc){
         room.settings.roleCounts[r] = clamp(rc[r], 0, 18);
       }
+      // 保证修改后总数不超过房间容量
+      let total = ROLE_LIST.reduce((a,k) => a + (room.settings.roleCounts[k] || 0), 0);
+      if (total > room.settings.maxPlayers) {
+        room.settings.roleCounts.villager = Math.max(0, (room.settings.roleCounts.villager || 0) - (total - room.settings.maxPlayers));
+      }
+      
       ROLE_LIST.forEach(r => {
         const limit = room.settings.roleCounts[r] || 0;
         const chosen = room.players.filter(x => x.role === r);
@@ -746,7 +777,6 @@ function renderGame(){
   $('#hdRoom').textContent = r.id; $('#hdName').textContent = me ? me.name : '-';
   $('#hdStage').textContent = r.stage === 'lobby' ? '准备中' : (g && g.winner ? '已结束' : (g ? (g.phase === 'night' ? '夜晚' : '白天') : '游戏中'));
   
-  // 渲染左右玩家
   const n = r.players.length, half = Math.ceil(n / 2);
   const mk = (p, idx) => {
     const cls = ['pcard']; if (!p.alive) cls.push('dead'); if (p.id === myId) cls.push('me'); if (p.isSheriff) cls.push('sheriff');
@@ -761,7 +791,6 @@ function renderGame(){
   if (lh !== lastLeft){ $('#colLeft').innerHTML = lh; lastLeft = lh; }
   if (rh !== lastRight){ $('#colRight').innerHTML = rh; lastRight = rh; }
 
-  // 渲染中间
   let html = !me ? '' : (r.stage === 'lobby' || !g ? buildLobby(r, me) : (g.winner ? buildGameOver(r, g, me) : buildPlaying(r, g, me)));
   if (html !== lastCenter){ $('#center').innerHTML = html; lastCenter = html; rebindDrag(); }
   if (g && !g.winner) handleVoice(r, g);
