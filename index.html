@@ -265,6 +265,7 @@ input[type=text]:focus{border-color:#6d5cff}
     <button id="btnEndGame" class="end-game-btn hidden" title="结束这场游戏">结束游戏</button>
     <div id="netStatus" class="status-bar"><span class="dot"></span>已连接</div>
     <button id="btnVoice" style="padding:6px 12px;font-size:12px">🔊 语音开</button>
+    <input id="voiceVol" type="range" min="30" max="100" step="5" value="100" title="语音音量" style="width:76px;vertical-align:middle">
   </header>
   <main>
     <aside id="colLeft" class="player-col"></aside>
@@ -279,6 +280,9 @@ let peer = null, isHost = false, room = null, localRoom = null;
 let myId = null, myName = '', myRoomId = '', hostConn = null;
 let clientConns = new Map(), clockOffset = 0, connected = false;
 let voiceOn = true;
+// 语音音量：默认拉到最大，并按上次设置的记忆恢复
+let voiceVol = 1;
+try { const sv = parseFloat(localStorage.getItem('wolf_voice_vol')); if (!isNaN(sv)) voiceVol = Math.min(1, Math.max(0.3, sv)); } catch(e){}
 const spoken = new Set();
 let lastLeft = '', lastCenter = '';
 
@@ -399,7 +403,11 @@ function tryGuest(roomId, name){
 }
 
 function resetLogin(){ $('#btnEnter').disabled=false; $('#btnEnter').textContent='进 入 房 间'; }
-function showGame(){ $('#login').classList.add('hidden'); $('#game').classList.remove('hidden'); }
+function showGame(){
+  $('#login').classList.add('hidden'); $('#game').classList.remove('hidden');
+  const volEl = $('#voiceVol');
+  if (volEl) volEl.value = String(Math.round(voiceVol * 100));
+}
 
 /* ---- 退出房间：游戏未开始时返回进入房间页面 ---- */
 function leaveRoom(){
@@ -471,10 +479,82 @@ function handleLeave(conn){
   broadcastState();
 }
 
+/* ---- 视角脱敏：只让自己的身份可见，其他玩家的角色一律隐去 ---- */
+function sanitizeFor(r, viewerId){
+  if (!r) return null;
+  if (r.__sanitized) return r;   // 已经是某个视角的副本，不再二次裁剪
+  const players = r.players.map(p => ({
+    ...p,
+    role: p.id === viewerId ? p.role : null,   // 只保留自己的身份
+    picked: !!p.role                          // 其他人只体现“已选/未选”
+  }));
+  // 各角色被选走的次数：供选择面板判断还能不能选，但不暴露是谁选的
+  const roleUsage = {};
+  ROLE_LIST.forEach(k => { roleUsage[k] = 0; });
+  r.players.forEach(p => { if (p.role) roleUsage[p.role] = (roleUsage[p.role] || 0) + 1; });
+
+  const viewer = r.players.find(p => p.id === viewerId);
+  const vDef = viewer && viewer.role ? ROLE_DEF[viewer.role] : null;
+  const pack = r.players.filter(p => p.alive && p.role && p.role !== 'mechwolf' && ROLE_DEF[p.role] && ROLE_DEF[p.role].camp === 'wolf');
+  const isWolfViewer = !!(vDef && vDef.camp === 'wolf');
+  // 只有狼队成员能看到队友；小狼全灭后由机械狼接管
+  const wolfTeam = isWolfViewer
+    ? (pack.length ? pack : r.players.filter(p => p.alive && p.role === 'mechwolf')).map(p => p.id)
+    : [];
+
+  const out = { ...r, __sanitized: true, players, roleUsage, wolfTeam, packAlive: pack.length, readyCount: r.players.filter(p => p.role).length, mechBreakReady: mechShieldBreakReady(r) };
+
+  if (r.game){
+    const g = JSON.parse(JSON.stringify(r.game));
+    // 查验结果只留自己的
+    const sc = {}; if (g.seerChecks && g.seerChecks[viewerId]) sc[viewerId] = g.seerChecks[viewerId];
+    g.seerChecks = sc;
+    const pc = {}; if (g.psychicChecks && g.psychicChecks[viewerId]) pc[viewerId] = g.psychicChecks[viewerId];
+    g.psychicChecks = pc;
+    // 机械狼学到的技能只有它自己知道
+    if (!(viewer && viewer.role === 'mechwolf')){ g.mechLearn = null; g.mechLearnTarget = null; }
+
+    // 狼队刀口：先算出最终刀口，再按视角裁剪
+    const voteVals = Object.values(r.game.wolfVotes || {});
+    let killTarget = null;
+    if (voteVals.length){
+      const cnt = {}; voteVals.forEach(v => cnt[v] = (cnt[v] || 0) + 1);
+      let best = 0; for (const k in cnt) if (cnt[k] > best){ best = cnt[k]; killTarget = k; }
+    }
+    if (isWolfViewer){
+      const mine = r.game.wolfVotes && r.game.wolfVotes[viewerId];
+      g.wolfVotes = mine ? { [viewerId]: mine } : {};
+    } else {
+      // 女巫只知道“谁被刀了”，不知道是谁投的票
+      g.wolfKillHint = (viewer && viewer.role === 'witch') ? killTarget : null;
+      g.wolfVotes = {};
+    }
+    // 各族夜间技能目标只有本人可见
+    if (!(viewer && viewer.role === 'guard')) g.guardTarget = null;
+    if (!(viewer && viewer.role === 'witch')){ g.witchPoison = null; g.witchHeal = false; g.witchDone = false; }
+    if (!(viewer && viewer.role === 'mechwolf')){ g.mechGuardTarget = null; g.mechShieldBreak = null; g.mechPoison = null; }
+    // 开枪时只有开枪者本人知道自己是狼王还是猎人
+    if (g.gunId !== viewerId){ g.gunKind = null; g.gunQueue = []; }
+    // 死因（被刀/被毒/被投）只让本人知道，防止借死因反推女巫、机械守卫
+    if (!out.players.some(p => p.id === viewerId && !p.alive)){
+      out.players = out.players.map(p => (p.alive ? p : { ...p, deathBy: null }));
+    }
+    // 昨晚谁死了是公开信息，保留
+
+    out.game = g;
+    // 对局结束后公开全部身份，便于复盘
+    if (g.winner) out.players = r.players.map(p => ({ ...p, picked: !!p.role }));
+  }
+  return out;
+}
+
 function broadcastState(){
   if (!isHost || !room) return;
-  const msg = { type:'state', room, serverNow: now() };
-  clientConns.forEach(conn => { try{conn.send(msg);}catch(e){} });
+  const serverNow = now();
+  // 每个玩家只收到自己视角的房间数据，避免从数据里看到别人的身份
+  clientConns.forEach((conn, pid) => {
+    try{ conn.send({ type:'state', room: sanitizeFor(room, pid), serverNow }); }catch(e){}
+  });
   renderGame();   // 关键修复：房主自己的界面也要刷新，否则调完人数/顺序看不到变化
 }
 
@@ -599,7 +679,7 @@ function handleAction(conn, action){
       if (g.mechLearn) break;
       g.mechLearn = t.role; g.mechLearnTarget = t.id; g.mechLearnNight = g.night;
       g.mechDone = true;
-      logMsg(room, `机械狼学习了 ${pNum(room, t.id)} 号玩家的技能`);
+      // 不写入公共事件记录：学习对象属于机械狼的私有信息
       break;
     }
     /* ---- 机械狼：学女巫后的毒药 ---- */
@@ -725,7 +805,7 @@ function beginGun(r){
     const sec = job.kind === 'wolfking' ? (r.settings.wolfTime || 30) : HUNTER_SHOOT_SEC;
     g.step = 'gun_shoot'; g.stepSeq++;
     g.duration = sec * 1000; g.deadline = now() + sec * 1000;
-    g.announce = (job.kind === 'wolfking' ? '狼王' : '猎人') + '请选择开枪目标';
+    g.announce = '请选择开枪目标';
     return true;
   }
   return false;
@@ -901,7 +981,7 @@ function resolveNight(r){
   // 机械守卫守护的人被下毒，女巫反噬
   if (witchBackfired){
     const w = r.players.find(p => p.alive && p.role === 'witch');
-    if (w){ killPlayer(r, w, 'mechguard'); nightDeathIds.push(w.id); logMsg(r, `${pNum(r, w.id)} 号女巫被机械守卫反噬出局`); }
+    if (w){ killPlayer(r, w, 'mechguard'); nightDeathIds.push(w.id); logMsg(r, `第 ${g.night} 夜，${pNum(r, w.id)} 号死亡`); }
     else logMsg(r, '女巫未在场，机械守卫的守护生效');
   }
 
@@ -1113,14 +1193,33 @@ function startClientLoop(){
 }
 
 /* ================= 渲染与事件 ================= */
+// 优先挑选中文音色：选对音色后中文明亮度更好，读起来也更响
+function pickZhVoice(){
+  try {
+    const list = window.speechSynthesis.getVoices() || [];
+    if (!list.length) return null;
+    return list.find(v => /zh[-_]?CN/i.test(v.lang)) || list.find(v => /^zh/i.test(v.lang)) || null;
+  } catch(e){ return null; }
+}
 function speak(text){
   if (!voiceOn || !text || !('speechSynthesis' in window)) return;
-  try { window.speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(text); u.lang='zh-CN'; u.rate=1.05; window.speechSynthesis.speak(u); } catch(e){}
+  try {
+    window.speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = 'zh-CN';
+    u.rate = 1.05;
+    u.volume = voiceVol;          // 音量最大，可自行下调
+    u.pitch = 1;
+    const v = pickZhVoice(); if (v) u.voice = v;
+    window.speechSynthesis.speak(u);
+  } catch(e){}
 }
 function sayOnce(key, text){ if (spoken.has(key)) return; spoken.add(key); speak(text); }
 
 function renderGame(){
-  const r = isHost ? room : localRoom; if (!r) return;
+  const raw = isHost ? room : localRoom; if (!raw) return;
+  // 房主也按自己的视角渲染，保证“看不到别人身份”对所有人生效
+  const r = sanitizeFor(raw, myId); if (!r) return;
   const me = r.players.find(p => p.id === myId); const g = r.game;
   $('#hdRoom').textContent = r.id; $('#hdName').textContent = me ? me.name : '-';
   $('#hdStage').textContent = r.stage === 'lobby' ? '准备中' : (g && g.winner ? '已结束' : (g ? (g.phase === 'night' ? '夜晚' : '白天') : '游戏中'));
@@ -1153,14 +1252,17 @@ function renderGame(){
 function esc(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
 function buildLobby(r, me){
-  const isHost = (myId === 'host'), allReady = r.players.every(p => p.role) && r.players.length >= 3;
+  const isHost = (myId === 'host');
+  const pickedN = (r.readyCount != null) ? r.readyCount : r.players.filter(p => p.role).length;
+  const allReady = pickedN === r.players.length && r.players.length >= 3;
   const s = r.settings, rc = s.roleCounts || defaultRoleCounts();
   const total = ROLE_LIST.reduce((a,k) => a + (rc[k] || 0), 0);
   let h = '';
 
   h += `<div class="panel"><h2>🎭 选择你的角色</h2><div class="role-pick">`;
   ROLE_LIST.forEach(role => {
-    const limit = rc[role] || 0, used = r.players.filter(p => p.role === role).length;
+    const limit = rc[role] || 0;
+    const used = (r.roleUsage && r.roleUsage[role] != null) ? r.roleUsage[role] : r.players.filter(p => p.role === role).length;
     const remain = Math.max(0, limit - used), mine = me.role === role;
     const disabled = limit === 0 || (remain <= 0 && !mine);
     const cls = 'rbtn' + (mine ? ' sel' : '') + (disabled ? ' taken' : '');
@@ -1169,7 +1271,13 @@ function buildLobby(r, me){
   h += `</div><div style="margin-top:14px;font-size:13px;color:#8b93bb">你的角色：${me.role ? `<b style="color:#f1c40f">${ROLE_DEF[me.role].name}</b>` : '未选择'}</div></div>`;
 
   h += `<div class="panel"><h2>👥 房间玩家（${r.players.length} / ${s.maxPlayers}）</h2><div class="plist">`;
-  r.players.forEach((p, i) => { h += `<div class="pchip">${i+1}号 · ${esc(p.name)} · ${p.role ? ROLE_DEF[p.role].name : '未选'}</div>`; });
+  r.players.forEach((p, i) => {
+    const isMe = p.id === myId;
+    const mineName = p.role ? ROLE_DEF[p.role].name : '';
+    const label = isMe ? (mineName || '未选') : (p.picked || p.role ? '已选' : '未选');
+    const color = isMe && mineName ? '#f1c40f' : '#8b93bb';
+    h += `<div class="pchip">${i+1}号 · ${esc(p.name)} · <span style="color:${color}">${label}</span></div>`;
+  });
   h += `</div></div>`;
 
   h += `<div class="panel"><h2>⚙️ 时长设置 ${isHost ? '' : '<span style="font-size:12px;color:#6b7290">（仅房主可调）</span>'}</h2>`;
@@ -1271,10 +1379,11 @@ function buildPlaying(r, g, me){
 function buildStepBody(r, g, me){
   let h = '';
   if (g.step === 'night_wolves'){
-    const isWolf = me.alive && me.role && aliveKillers(r).some(w => w.id === me.id);
+    const teamIds = (r.wolfTeam && r.wolfTeam.length) ? r.wolfTeam : aliveKillers(r).map(w => w.id);
+    const isWolf = me.alive && teamIds.includes(me.id);
     if (!isWolf) h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:20px">请闭眼…</div>`;
     else {
-      const others = aliveKillers(r).filter(p => p.id !== me.id);
+      const others = teamIds.filter(id => id !== me.id).map(id => pById(r, id)).filter(Boolean);
       h += `<div style="text-align:center;font-size:13px;color:#e07bff;margin-bottom:8px">队友：${others.length ? others.map(p => pNum(r,p.id)+'号').join('、') : '无'}</div>
             <div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:8px">选择要击杀的玩家</div><div class="target-grid">`;
       r.players.filter(p => p.alive && p.id !== me.id).forEach(p => {
@@ -1323,7 +1432,7 @@ function buildStepBody(r, g, me){
             }
           }
         } else if (learned === '小狼'){
-          const rd = mechShieldBreakReady(r);
+          const rd = (r.mechBreakReady != null) ? r.mechBreakReady : mechShieldBreakReady(r);
           if (!rd) h += `<div style="text-align:center;color:#8b93bb;font-size:13px;padding:10px">需在全部小狼出局后，才可获得破盾刀</div>`;
           else {
             h += `<div style="text-align:center;font-size:13px;color:#e74c3c;margin-bottom:8px">破盾刀：无视守卫的守护，带走一名玩家</div><div class="target-grid">`;
@@ -1360,8 +1469,8 @@ function buildStepBody(r, g, me){
     } else h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:20px">请闭眼…</div>`;
   } else if (g.step === 'night_witch'){
     if (me.alive && me.role === 'witch'){
-      const voteVals = Object.values(g.wolfVotes || {}); let killTarget = null;
-      if (voteVals.length){ const cnt = {}; voteVals.forEach(v => cnt[v] = (cnt[v] || 0) + 1); let best = 0; for (const k in cnt) if (cnt[k] > best){ best = cnt[k]; killTarget = k; } }
+      const voteVals = Object.values(g.wolfVotes || {}); let killTarget = g.wolfKillHint || null;
+      if (!killTarget && voteVals.length){ const cnt = {}; voteVals.forEach(v => cnt[v] = (cnt[v] || 0) + 1); let best = 0; for (const k in cnt) if (cnt[k] > best){ best = cnt[k]; killTarget = k; } }
       if (g.witchDone) h += `<div style="text-align:center;padding:16px;color:#8b93bb;font-size:14px">已行动…</div>`;
       else {
         h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:10px">解药：${g.witchHealUsed ? '已用完' : '可用'} ｜ 毒药：${g.witchPoisonUsed ? '已用完' : '可用'}</div>`;
@@ -1595,6 +1704,10 @@ $('#btnVoice').addEventListener('click', () => {
   voiceOn = !voiceOn;
   $('#btnVoice').textContent = voiceOn ? '🔊 语音开' : '🔇 语音关';
   if (!voiceOn && window.speechSynthesis) window.speechSynthesis.cancel();
+});
+$('#voiceVol').addEventListener('input', e => {
+  voiceVol = Math.min(1, Math.max(0.3, (parseInt(e.target.value, 10) || 100) / 100));
+  try { localStorage.setItem('wolf_voice_vol', String(voiceVol)); } catch(err){}
 });
 $('#btnEnter').addEventListener('click', enterRoom);
 $('#btnLeave').addEventListener('click', leaveRoom);
