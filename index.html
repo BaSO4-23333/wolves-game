@@ -283,6 +283,18 @@ input[type=text]:focus{border-color:#6d5cff}
   </div>
 </div>
 
+  <dialog id="revealRolesDialog" class="modal-box"
+        aria-labelledby="revealRolesTitle"
+        style="position:fixed;inset:0;margin:auto;color:#e8eaf4;
+               max-width:calc(100% - 32px);max-height:85vh;overflow:auto">
+  <h2 id="revealRolesTitle" class="modal-question">🎭 本局身份揭晓</h2>
+  <ul id="revealRolesList" class="plist"
+      style="list-style:none;flex-direction:column;text-align:left"></ul>
+  <form method="dialog" class="btnrow">
+    <button class="primary" type="submit" autofocus>关闭</button>
+  </form>
+</dialog>
+
 <div id="game" class="screen hidden">
   <header>
     <button id="btnLeave" class="leave-btn hidden" title="退出该房间">← 退出房间</button>
@@ -1372,6 +1384,8 @@ function renderGame(){
   // 房主也按自己的视角渲染，保证“看不到别人身份”对所有人生效
   const r = sanitizeFor(raw, myId); if (!r) return;
   const me = r.players.find(p => p.id === myId); const g = r.game;
+    const revealDialog = $('#revealRolesDialog');
+  if ((!g || !g.winner) && revealDialog.open) revealDialog.close();
   // 步骤切换（或回到大厅/结束）后，之前没点确认的选择自动作废
   if (pendingPick && (!g || r.stage !== 'playing' || g.winner || pendingPick.seq !== g.stepSeq)) pendingPick = null;
   $('#hdRoom').textContent = r.id; $('#hdName').textContent = me ? me.name : '-';
@@ -1759,18 +1773,24 @@ function buildGameOver(r, g, me){
   const ended = g.winner === 'ended';
   const good = g.winner === 'good';
   const banner = ended
-    ? `<div class="winner-banner win-ended">⏹️ 游戏已结束</div>`
-    : `<div class="winner-banner ${good ? 'win-good' : 'win-wolf'}">${good ? '🎉 好人阵营胜利' : '🐺 狼人阵营胜利'}</div>`;
-  let h = `<div class="panel">${banner}<h2>全部身份</h2><div class="plist">`;
-  r.players.forEach((p, i) => {
-    const def = ROLE_DEF[p.role];
-    h += `<div class="pchip" style="${p.alive ? '' : 'opacity:.45'}">${i+1}号 · ${esc(p.name)} · <b style="color:${def && def.camp === 'wolf' ? '#e74c3c' : '#27ae60'}">${def ? def.name : '?'}</b> ${p.alive ? ' 🟢' : ' ⚰️'}</div>`;
-  });
-  h += `</div>`;
-  if (myId === 'host') h += `<div class="btnrow" style="margin-top:20px"><button class="primary" data-action="backLobby">返回房间</button></div>`;
-  else h += `<div style="text-align:center;color:#6b7290;font-size:13px;margin-top:16px">等待房主返回房间…</div>`;
-  h += `</div>`;
-  return h;
+    ? '<div class="winner-banner win-ended">⏹️ 游戏已结束</div>'
+    : `<div class="winner-banner ${good ? 'win-good' : 'win-wolf'}">
+         ${good ? '🎉 好人阵营胜利' : '🐺 狼人阵营胜利'}
+       </div>`;
+
+  let h = `<div class="panel">
+    ${banner}
+    <div class="btnrow">
+      <button type="button" class="primary" data-action="revealRoles">确定</button>
+    </div>`;
+
+  if (myId === 'host'){
+    h += '<div class="btnrow"><button data-action="backLobby">返回房间</button></div>';
+  } else {
+    h += '<div class="stage-sub" style="margin-top:16px">等待房主返回房间…</div>';
+  }
+
+  return h + '</div>';
 }
 
 function handleVoice(r, g){
@@ -1841,6 +1861,25 @@ document.addEventListener('click', e => {
     case 'pickRole':     sendAction('pickRole', { role: el.dataset.role }); break;
     case 'startGame':    sendAction('startGame'); break;
     case 'backLobby':    sendAction('backLobby'); break;
+    case 'revealRoles': {
+      const current = isHost ? room : localRoom;
+      if (!current || !current.game || !current.game.winner) break;
+
+      const view = sanitizeFor(current, myId);
+      const dialog = $('#revealRolesDialog');
+      $('#revealRolesList').innerHTML = view.players.map((p, i) => {
+        const def = ROLE_DEF[p.role];
+        const color = def && def.camp === 'wolf' ? '#ff8075' : '#65d995';
+        return `<li class="pchip">
+          ${i + 1}号 · ${esc(p.name)} ·
+          <b style="color:${color}">${def ? def.name : '未知'}</b>
+          <span style="color:#b6bcd8">（${p.alive ? '存活' : '已出局'}）</span>
+        </li>`;
+      }).join('');
+
+      if (!dialog.open) dialog.showModal();
+      break;
+    }
 
     case 'moveUp': {
       if (!isHost) break;
