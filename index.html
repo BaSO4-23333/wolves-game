@@ -67,6 +67,33 @@ main{flex:1;display:flex;overflow:hidden;gap:12px;padding:12px}
 .pcard.sheriff::after{content:"👮";position:absolute;top:-8px;right:-6px;font-size:16px;
   filter:drop-shadow(0 2px 4px #000)}
 .pcard .tag{font-size:10px;color:#f39c12;flex-shrink:0;margin-left:2px}
+/* 用户名右侧的身份标注（字号比用户名小一号） */
+.pcard .prole{font-size:10px;font-weight:700;flex-shrink:0;margin-left:3px;white-space:nowrap}
+
+/* 右侧「我的操作」栏 */
+.action-col{width:196px;flex-shrink:0;display:flex;flex-direction:column;gap:6px;
+  overflow-y:auto;padding:4px}
+.action-col::-webkit-scrollbar{width:4px}
+.action-col::-webkit-scrollbar-thumb{background:#333a58;border-radius:2px}
+.act-title{font-size:12px;color:#8b93bb;font-weight:700;padding:4px 4px 6px;flex-shrink:0}
+.act-item{background:rgba(30,35,58,.8);border:1px solid rgba(120,130,200,.18);
+  border-radius:8px;padding:7px 9px;font-size:12px;color:#c9cfe8;line-height:1.5;flex-shrink:0}
+.act-empty{font-size:11px;color:#5b6280;padding:4px}
+
+/* 操作确认栏 */
+.confirm-row{margin-top:12px;padding:10px 12px;border-radius:10px;
+  background:rgba(109,92,255,.12);border:1px solid rgba(109,92,255,.35);text-align:center}
+.confirm-label{font-size:13px;color:#d7d0ff;margin-bottom:8px}
+.tbtn.pend{border-color:#f1c40f;box-shadow:0 0 0 2px rgba(241,196,15,.35)}
+.vote-tag{display:block;font-size:10px;color:#f1c40f;margin-top:2px}
+.mate-line{text-align:center;font-size:12px;color:#8b93bb;margin-bottom:8px;line-height:1.7}
+
+/* 底部固定确认栏 */
+.confirm-bar{flex-shrink:0;display:flex;align-items:center;justify-content:center;gap:14px;
+  padding:10px 16px;background:rgba(20,23,38,.92);
+  border-top:1px solid rgba(120,130,200,.15)}
+.confirm-bar .confirm-tip{font-size:13px;color:#c9cfe8}
+.confirm-bar button{min-width:110px;padding:10px 20px;font-size:14px}
 
 #center{flex:1;overflow-y:auto;display:flex;flex-direction:column;align-items:center;padding:8px}
 #center::-webkit-scrollbar{width:6px}
@@ -219,6 +246,7 @@ input[type=text]:focus{border-color:#6d5cff}
   <div class="login-box">
     <h1>🐺 狼 人 杀</h1>
     <div class="sub">预 女 守 白 · 联 机 版</div>
+    <div style="font-size:11px;color:#6b7290;letter-spacing:1px;margin-bottom:10px">版本 2026-12-29 · 确认操作 / 身份标注 / 私有记录</div>
     <input id="inName" type="text" placeholder="请输入你的名称（不超过三个字）" maxlength="3" autocomplete="off">
     <input id="inRoom" type="text" placeholder="房间号（字母数字，2-16位）" maxlength="16" autocomplete="off">
     <button id="btnEnter" class="primary">进 入 房 间</button>
@@ -261,6 +289,7 @@ input[type=text]:focus{border-color:#6d5cff}
     <div>房间 <b id="hdRoom">-</b></div>
     <div>玩家 <b id="hdName">-</b></div>
     <div>阶段 <b id="hdStage">-</b></div>
+    <div style="font-size:11px;color:#5b6280">v2026-12-29</div>
     <div class="spacer"></div>
     <button id="btnEndGame" class="end-game-btn hidden" title="结束这场游戏">结束游戏</button>
     <div id="netStatus" class="status-bar"><span class="dot"></span>已连接</div>
@@ -270,7 +299,9 @@ input[type=text]:focus{border-color:#6d5cff}
   <main>
     <aside id="colLeft" class="player-col"></aside>
     <section id="center"></section>
+    <aside id="colRight" class="action-col"></aside>
   </main>
+  <div id="confirmBar" class="confirm-bar" style="display:none"></div>
 </div>
 
 <script>
@@ -285,6 +316,17 @@ let voiceVol = 1;
 try { const sv = parseFloat(localStorage.getItem('wolf_voice_vol')); if (!isNaN(sv)) voiceVol = Math.min(1, Math.max(0.3, sv)); } catch(e){}
 const spoken = new Set();
 let lastLeft = '', lastCenter = '';
+// 待确认操作：选择目标后先暂存，点“确认”才真正发出
+let pendingPick = null;   // { action, payload, label, seq }
+let lastRight = '', lastBar = '';
+// 需要先选目标、再点确认的操作
+const NEED_CONFIRM_LABEL = {
+  wolfKill:'刀人', seerCheck:'查验', psychicCheck:'查验', mechLearn:'学习',
+  mechPoison:'毒杀', mechGuard:'守护', mechBreak:'破盾刀', guardAction:'守护',
+  witchHeal:'使用解药', witchPoison:'毒杀', witchSkip:'不用药', mechSkip:'本夜不行动',
+  signup:'上警', withdraw:'退水', sheriffVote:'投票', dayVote:'投票',
+  sheriffOrder:'发言顺序', endSpeech:'结束发言', gunShoot:'开枪'
+};
 
 const ROLE_DEF = {
   seer:     { name:'预言家', camp:'good', god:true,  night:'night_seer'   },
@@ -494,25 +536,57 @@ function sanitizeFor(r, viewerId){
   r.players.forEach(p => { if (p.role) roleUsage[p.role] = (roleUsage[p.role] || 0) + 1; });
 
   const viewer = r.players.find(p => p.id === viewerId);
-  const vDef = viewer && viewer.role ? ROLE_DEF[viewer.role] : null;
+  const viewerRole = viewer ? viewer.role : null;
+  const vDef = viewerRole ? ROLE_DEF[viewerRole] : null;
   const pack = r.players.filter(p => p.alive && p.role && p.role !== 'mechwolf' && ROLE_DEF[p.role] && ROLE_DEF[p.role].camp === 'wolf');
-  const isWolfViewer = !!(vDef && vDef.camp === 'wolf');
-  // 只有狼队成员能看到队友；小狼全灭后由机械狼接管
-  const wolfTeam = isWolfViewer
-    ? (pack.length ? pack : r.players.filter(p => p.alive && p.role === 'mechwolf')).map(p => p.id)
-    : [];
+  const packAll = r.players.filter(p => p.role && p.role !== 'mechwolf' && ROLE_DEF[p.role] && ROLE_DEF[p.role].camp === 'wolf');
+  const isPackWolf = viewerRole === 'wolf' || viewerRole === 'wolfking';   // 小狼/狼王
+  const isMech = viewerRole === 'mechwolf';
+  const isWolfViewer = isPackWolf || isMech;
+  // 狼队互认：只有小狼/狼王能看到其他小狼/狼王；机械狼看不到任何队友，小狼也看不到机械狼
+  const wolfTeam = isPackWolf ? packAll.filter(p => p.id !== viewerId).map(p => p.id) : [];
+  const actorIds = aliveKillers(r).map(p => p.id);
+  const isWolfActor = actorIds.includes(viewerId) && (isPackWolf || isMech);
 
-  const out = { ...r, __sanitized: true, players, roleUsage, wolfTeam, packAlive: pack.length, readyCount: r.players.filter(p => p.role).length, mechBreakReady: mechShieldBreakReady(r) };
+  const out = { ...r, __sanitized: true, players, roleUsage,
+    wolfTeam, wolfActorIds: isWolfActor ? actorIds : [],
+    packAlive: pack.length, readyCount: r.players.filter(p => p.role).length,
+    mechBreakReady: mechShieldBreakReady(r),
+    marks: {}, ops: [] };
 
   if (r.game){
     const g = JSON.parse(JSON.stringify(r.game));
+    const marks = {};
     // 查验结果只留自己的
     const sc = {}; if (g.seerChecks && g.seerChecks[viewerId]) sc[viewerId] = g.seerChecks[viewerId];
     g.seerChecks = sc;
     const pc = {}; if (g.psychicChecks && g.psychicChecks[viewerId]) pc[viewerId] = g.psychicChecks[viewerId];
     g.psychicChecks = pc;
+    // 已查验过的记录也只给查验者本人
+    const seerSeenAll = g.seerSeen || {}; const psychSeenAll = g.psychicSeen || {};
+    g.seerSeen = seerSeenAll[viewerId] ? { [viewerId]: seerSeenAll[viewerId] } : {};
+    g.psychicSeen = psychSeenAll[viewerId] ? { [viewerId]: psychSeenAll[viewerId] } : {};
+    if (g.seerSeen[viewerId]){
+      Object.keys(g.seerSeen[viewerId]).forEach(tid => {
+        marks[tid] = { text: g.seerSeen[viewerId][tid] ? '狼人' : '好人', color: g.seerSeen[viewerId][tid] ? '#e74c3c' : '#27ae60' };
+      });
+    }
+    if (g.psychicSeen[viewerId]){
+      Object.keys(g.psychicSeen[viewerId]).forEach(tid => {
+        marks[tid] = { text: g.psychicSeen[viewerId][tid], color: '#8e7bff' };
+      });
+    }
+    // 狼队友的身份标注（仅小狼/狼王可见；机械狼不可见）
+    if (isPackWolf){
+      packAll.forEach(p => { if (p.id !== viewerId) marks[p.id] = { text: ROLE_DEF[p.role].name, color: '#e74c3c' }; });
+    }
+    out.marks = marks;
+    // 私有操作记录：只下发自己的
+    out.ops = (g.ops && g.ops[viewerId]) ? g.ops[viewerId].slice() : [];
+    delete g.ops;
+
     // 机械狼学到的技能只有它自己知道
-    if (!(viewer && viewer.role === 'mechwolf')){ g.mechLearn = null; g.mechLearnTarget = null; }
+    if (!isMech){ g.mechLearn = null; g.mechLearnTarget = null; }
 
     // 狼队刀口：先算出最终刀口，再按视角裁剪
     const voteVals = Object.values(r.game.wolfVotes || {});
@@ -521,18 +595,21 @@ function sanitizeFor(r, viewerId){
       const cnt = {}; voteVals.forEach(v => cnt[v] = (cnt[v] || 0) + 1);
       let best = 0; for (const k in cnt) if (cnt[k] > best){ best = cnt[k]; killTarget = k; }
     }
-    if (isWolfViewer){
+    if (isPackWolf){
+      // 狼队所有成员都能看到每个人的投票
+      g.wolfVotes = JSON.parse(JSON.stringify(r.game.wolfVotes || {}));
+    } else if (isMech && isWolfActor){
       const mine = r.game.wolfVotes && r.game.wolfVotes[viewerId];
       g.wolfVotes = mine ? { [viewerId]: mine } : {};
     } else {
       // 女巫只知道“谁被刀了”，不知道是谁投的票
-      g.wolfKillHint = (viewer && viewer.role === 'witch') ? killTarget : null;
+      g.wolfKillHint = (viewerRole === 'witch') ? killTarget : null;
       g.wolfVotes = {};
     }
     // 各族夜间技能目标只有本人可见
-    if (!(viewer && viewer.role === 'guard')) g.guardTarget = null;
-    if (!(viewer && viewer.role === 'witch')){ g.witchPoison = null; g.witchHeal = false; g.witchDone = false; }
-    if (!(viewer && viewer.role === 'mechwolf')){ g.mechGuardTarget = null; g.mechShieldBreak = null; g.mechPoison = null; }
+    if (viewerRole !== 'guard') g.guardTarget = null;
+    if (viewerRole !== 'witch'){ g.witchPoison = null; g.witchHeal = false; g.witchDone = false; }
+    if (!isMech){ g.mechGuardTarget = null; g.mechShieldBreak = null; g.mechPoison = null; }
     // 开枪时只有开枪者本人知道自己是狼王还是猎人
     if (g.gunId !== viewerId){ g.gunKind = null; g.gunQueue = []; }
     // 死因（被刀/被毒/被投）只让本人知道，防止借死因反推女巫、机械守卫
@@ -546,6 +623,15 @@ function sanitizeFor(r, viewerId){
     if (g.winner) out.players = r.players.map(p => ({ ...p, picked: !!p.role }));
   }
   return out;
+}
+
+// 某玩家的私有操作记录（只有本人能看到）
+function privMsg(r, pid, text){
+  const g = r && r.game; if (!g) return;
+  if (!g.ops) g.ops = {};
+  const arr = g.ops[pid] || (g.ops[pid] = []);
+  arr.push(text);
+  if (arr.length > 60) arr.shift();
 }
 
 function broadcastState(){
@@ -653,8 +739,28 @@ function handleAction(conn, action){
       spoken.clear();
       break;
     }
-    case 'wolfKill': if(g&&g.step==='night_wolves'&&p&&p.alive&&aliveKillers(room).some(w=>w.id===p.id)) g.wolfVotes[p.id]=action.target; break;
-    case 'seerCheck': if(g&&g.step==='night_seer'&&p&&p.alive&&p.role==='seer'&&!g.seerDone){ g.seerChecks[p.id]={target:action.target,isWolf:ROLE_DEF[pById(room,action.target).role]?.camp==='wolf'}; g.seerDone=true; } break;
+    case 'wolfKill': {
+      if(g && g.step==='night_wolves' && p && p.alive && aliveKillers(room).some(w=>w.id===p.id)){
+        const wt = pById(room, action.target);
+        if (!wt || !wt.alive || wt.id === p.id) break;
+        g.wolfVotes[p.id]=wt.id;
+        privMsg(room, p.id, `第 ${g.night} 夜：选择刀 ${pNum(room, wt.id)+'号 '+wt.name}`);
+      }
+      break;
+    }
+    case 'seerCheck': {
+      if(g && g.step==='night_seer' && p && p.alive && p.role==='seer' && !g.seerDone){
+        const t = pById(room, action.target);
+        if (!t || !t.alive || t.id === p.id) break;
+        const isWolf = !!(t && ROLE_DEF[t.role] && ROLE_DEF[t.role].camp==='wolf');
+        g.seerChecks[p.id]={target:action.target,isWolf};
+        if (!g.seerSeen) g.seerSeen = {}; if (!g.seerSeen[p.id]) g.seerSeen[p.id] = {};
+        g.seerSeen[p.id][action.target] = isWolf;      // 永久标注，供用户名旁显示
+        g.seerDone = true;
+        privMsg(room, p.id, `第 ${g.night} 夜：查验 ${t ? pNum(room, t.id)+'号 '+t.name : action.target} → ${isWolf ? '狼人' : '好人'}`);
+      }
+      break;
+    }
     /* ---- 通灵师：查验具体身份（机械狼显示其所学身份） ---- */
     case 'psychicCheck': {
       // 通灵师正常查验；学了通灵师的机械狼在自己的步骤里也能查验
@@ -667,8 +773,12 @@ function handleAction(conn, action){
       if (!checker) break;
       const t = pById(room, action.target); if (!t || !t.alive || t.id === p.id) break;
       if (!g.psychicChecks) g.psychicChecks = {};
-      g.psychicChecks[p.id] = { target: t.id, name: mechDisguise(room, t) };
+      const shown = mechDisguise(room, t);
+      g.psychicChecks[p.id] = { target: t.id, name: shown };
+      if (!g.psychicSeen) g.psychicSeen = {}; if (!g.psychicSeen[p.id]) g.psychicSeen[p.id] = {};
+      g.psychicSeen[p.id][t.id] = shown;              // 永久标注，供用户名旁显示
       if (checker === 'psychic') g.psychicDone = true; else g.mechDone = true;
+      privMsg(room, p.id, `第 ${g.night} 夜：通灵 ${pNum(room, t.id)}号 ${t.name} → ${shown}`);
       break;
     }
     /* ---- 机械狼：第一夜学习技能 ---- */
@@ -679,6 +789,7 @@ function handleAction(conn, action){
       if (g.mechLearn) break;
       g.mechLearn = t.role; g.mechLearnTarget = t.id; g.mechLearnNight = g.night;
       g.mechDone = true;
+      privMsg(room, p.id, `第 ${g.night} 夜：学习 ${pNum(room, t.id)}号 ${t.name} 的技能（${ROLE_DEF[t.role] ? ROLE_DEF[t.role].name : '未知'}）`);
       // 不写入公共事件记录：学习对象属于机械狼的私有信息
       break;
     }
@@ -688,7 +799,9 @@ function handleAction(conn, action){
       if (g.mechLearn !== 'witch' || g.mechPoisonUsed) break;
       if (g.night < (g.mechLearnNight || 1) + 1) break;
       const t = pById(room, action.target); if (!t || !t.alive || t.id === p.id) break;
-      g.mechPoison = t.id; g.mechDone = true; break;
+      g.mechPoison = t.id; g.mechDone = true;
+      privMsg(room, p.id, `第 ${g.night} 夜：使用毒药毒杀 ${pNum(room, t.id)}号 ${t.name}`);
+      break;
     }
     /* ---- 机械狼：学守卫后的守护 ---- */
     case 'mechGuard': {
@@ -696,29 +809,63 @@ function handleAction(conn, action){
       if (g.mechLearn !== 'guard') break;
       if (g.night < (g.mechLearnNight || 1) + 1) break;
       const t = pById(room, action.target); if (!t || !t.alive) break;
-      g.mechGuardTarget = t.id; g.mechDone = true; break;
+      g.mechGuardTarget = t.id; g.mechDone = true;
+      privMsg(room, p.id, `第 ${g.night} 夜：守护 ${pNum(room, t.id)}号 ${t.name}`);
+      break;
     }
     /* ---- 机械狼：学小狼后的破盾刀 ---- */
     case 'mechBreak': {
       if (!g || g.step !== 'night_mech' || !p || !p.alive || p.role !== 'mechwolf' || g.mechDone) break;
       if (!mechShieldBreakReady(room)) break;
       const t = pById(room, action.target); if (!t || !t.alive || t.id === p.id) break;
-      g.mechShieldBreak = t.id; g.mechDone = true; break;
+      g.mechShieldBreak = t.id; g.mechDone = true;
+      privMsg(room, p.id, `第 ${g.night} 夜：使用破盾刀刀 ${pNum(room, t.id)}号 ${t.name}`);
+      break;
     }
     case 'mechSkip': {
       if (!g || g.step !== 'night_mech' || !p || p.role !== 'mechwolf') break;
       if (g.mechLearn && g.night === 1 && !g.mechLearnTarget) break;
       g.mechDone = true; break;
     }
-    case 'witchAction': if(g&&g.step==='night_witch'&&p&&p.alive&&p.role==='witch'&&!g.witchDone){ if(action.heal&&!g.witchHealUsed)g.witchHeal=true; if(action.poison&&!g.witchPoisonUsed)g.witchPoison=action.poison; g.witchDone=true; } break;
-    case 'guardAction': if(g&&g.step==='night_guard'&&p&&p.alive&&p.role==='guard'&&!g.guardDone){ g.guardTarget=action.target; g.guardDone=true; } break;
-    case 'signup': if(g&&g.step==='sheriff_signup'&&p&&p.alive&&action.value&&!g.candidates.includes(p.id)) g.candidates.push(p.id); break;
-    case 'withdraw': if(g&&g.step==='sheriff_withdraw'&&g.candidates.includes(p.id)&&!g.withdrawn.includes(p.id)) g.withdrawn.push(p.id); break;
-    case 'sheriffVote': if(g&&g.step==='sheriff_vote'&&p&&p.alive&&!g.candidates.includes(p.id)) g.sheriffVotes[p.id]=action.target; break;
+    case 'witchAction': {
+      if(g && g.step==='night_witch' && p && p.alive && p.role==='witch' && !g.witchDone){
+        if(action.heal && !g.witchHealUsed){ g.witchHeal=true; privMsg(room, p.id, `第 ${g.night} 夜：使用解药救下 ${action.healTarget ? pNum(room, action.healTarget)+'号 '+ (pById(room, action.healTarget)||{}).name : '被刀玩家'}`); }
+        if(action.poison && !g.witchPoisonUsed){ g.witchPoison=action.poison; const t=pById(room, action.poison); privMsg(room, p.id, `第 ${g.night} 夜：使用毒药毒杀 ${t ? pNum(room, t.id)+'号 '+t.name : action.poison}`); }
+        if (!action.heal && !action.poison) privMsg(room, p.id, `第 ${g.night} 夜：未使用药水`);
+        g.witchDone=true;
+      }
+      break;
+    }
+    case 'guardAction': {
+      if(g && g.step==='night_guard' && p && p.alive && p.role==='guard' && !g.guardDone){
+        const gt = pById(room, action.target); if (!gt || !gt.alive) break;
+        g.guardTarget=gt.id; g.guardDone=true;
+        privMsg(room, p.id, `第 ${g.night} 夜：守护 ${pNum(room, gt.id)+'号 '+gt.name}`);
+      }
+      break;
+    }
+    case 'signup': if(g&&g.step==='sheriff_signup'&&p&&p.alive&&action.value&&!g.candidates.includes(p.id)){ g.candidates.push(p.id); privMsg(room, p.id, `第 ${g.night} 天：上警竞选警长`); } break;
+    case 'withdraw': if(g&&g.step==='sheriff_withdraw'&&g.candidates.includes(p.id)&&!g.withdrawn.includes(p.id)){ g.withdrawn.push(p.id); privMsg(room, p.id, `第 ${g.night} 天：退出警长竞选`); } break;
+    case 'sheriffVote': if(g&&g.step==='sheriff_vote'&&p&&p.alive&&!g.candidates.includes(p.id)){
+      const sv = pById(room, action.target);
+      if (!sv || !g.candidates.includes(sv.id) || g.withdrawn.includes(sv.id)) break;
+      g.sheriffVotes[p.id]=sv.id;
+      privMsg(room, p.id, `第 ${g.night} 天：警长投票给 ${pNum(room, sv.id)+'号 '+sv.name}`);
+    } break;
     case 'endSpeech': if(g&&g.step==='speech'&&g.speakList[g.speakIdx]===p.id) advanceStep(room); break;
-    case 'dayVote': if(g&&g.step==='day_vote'&&p&&p.alive) g.dayVotes[p.id]=action.target; break;
-    case 'sheriffOrder': if(g&&g.step==='sheriff_order'&&g.sheriff===p.id){ g.orderMode=action.mode; g.orderChosen=true; } break;
-    case 'gunShoot': if(g&&g.step==='gun_shoot'&&g.gunId===p.id){ g.gunTarget=action.target||null; g.gunDone=true; advanceStep(room); } break;
+    case 'dayVote': if(g&&g.step==='day_vote'&&p&&p.alive){
+      const dv = pById(room, action.target);
+      if (!dv || !dv.alive || dv.id === p.id) break;
+      g.dayVotes[p.id]=dv.id;
+      privMsg(room, p.id, `第 ${g.night} 天：白天投票给 ${pNum(room, dv.id)+'号 '+dv.name}`);
+    } break;
+    case 'sheriffOrder': if(g&&g.step==='sheriff_order'&&g.sheriff===p.id){ g.orderMode=action.mode; g.orderChosen=true; privMsg(room, p.id, `第 ${g.night} 天：警长选择${action.mode==='prev'?'逆序':'顺序'}发言`); } break;
+    case 'gunShoot': if(g&&g.step==='gun_shoot'&&g.gunId===p.id){
+      g.gunTarget=action.target||null; g.gunDone=true;
+      if (action.target){ const t = pById(room, action.target); privMsg(room, p.id, `开枪带走 ${t ? pNum(room, t.id)+'号 '+t.name : action.target}`); }
+      else privMsg(room, p.id, '放弃开枪');
+      advanceStep(room);
+    } break;
     case 'leaveRoom': {
       // 客人的退出请求：把它从房间移除（大厅阶段）或标记出局（对局中）
       if (!room || isRoomHost) break;
@@ -842,6 +989,10 @@ function startGame(r){
     speakList:[], speakIdx:0, speakKind:'day', dayVotes:{}, orderMode:null, orderChosen:false,
     hunterId:null, hunterShot:null, hunterDone:false, wolfKingUsed:false,
     gunQueue:[], gunId:null, gunKind:null, gunTarget:null, gunDone:false,
+    // 永久查验记录 {玩家id:{目标id:结果}}，只给查验者本人看，用于用户名旁标注
+    seerSeen:{}, psychicSeen:{},
+    // 私有操作日志 {玩家id:[文本]}，只下发本人
+    ops:{},
     winner:null, log:[]
   };
   logMsg(r, '游戏开始，第 1 夜降临…');
@@ -1221,6 +1372,8 @@ function renderGame(){
   // 房主也按自己的视角渲染，保证“看不到别人身份”对所有人生效
   const r = sanitizeFor(raw, myId); if (!r) return;
   const me = r.players.find(p => p.id === myId); const g = r.game;
+  // 步骤切换（或回到大厅/结束）后，之前没点确认的选择自动作废
+  if (pendingPick && (!g || r.stage !== 'playing' || g.winner || pendingPick.seq !== g.stepSeq)) pendingPick = null;
   $('#hdRoom').textContent = r.id; $('#hdName').textContent = me ? me.name : '-';
   $('#hdStage').textContent = r.stage === 'lobby' ? '准备中' : (g && g.winner ? '已结束' : (g ? (g.phase === 'night' ? '夜晚' : '白天') : '游戏中'));
   // 结束游戏按钮：仅房主、且对局进行中时出现
@@ -1237,8 +1390,12 @@ function renderGame(){
     let tag = '';
     if (g && g.step === 'sheriff_signup' && g.candidates.includes(p.id)) tag = '<div class="tag">上警</div>';
     if (g && g.step === 'sheriff_withdraw' && g.candidates.includes(p.id) && !g.withdrawn.includes(p.id)) tag = '<div class="tag">退水</div>';
-    // 统一显示为“x号·名称”
-    return `<div class="${cls.join(' ')}"><div class="num">${idx + 1}号</div><div class="pname">·${esc(p.name)}</div>${tag}</div>`;
+    // 身份标注：狼队友身份 / 预言家查验结果 / 通灵师查验结果（只对本人可见）
+    let mark = '';
+    const mkInfo = r.marks && r.marks[p.id];
+    if (mkInfo) mark = `<span class="prole" style="color:${mkInfo.color}">${esc(mkInfo.text)}</span>`;
+    // 统一显示为“x号·名称"
+    return `<div class="${cls.join(' ')}"><div class="num">${idx + 1}号</div><div class="pname">·${esc(p.name)}${mark}</div>${tag}</div>`;
   };
   // 所有玩家统一放在左侧一列
   const lh = r.players.map((p, i) => mk(p, i)).join('');
@@ -1246,7 +1403,36 @@ function renderGame(){
 
   let html = !me ? '' : (r.stage === 'lobby' || !g ? buildLobby(r, me) : (g.winner ? buildGameOver(r, g, me) : buildPlaying(r, g, me)));
   if (html !== lastCenter){ $('#center').innerHTML = html; lastCenter = html; }
+  renderRightCol(r, g);
+  renderConfirmBar();
   if (g && !g.winner) handleVoice(r, g);
+}
+
+// 右侧栏：只有本人看得到的操作记录
+function renderRightCol(r, g){
+  const el = document.getElementById('colRight'); if (!el) return;
+  const ops = (r && r.ops) ? r.ops : [];
+  let h = '<div class="act-title">📋 我的操作</div>';
+  if (!r || r.stage === 'lobby' || !g || !ops.length){
+    h += '<div class="act-empty">暂无操作记录</div>';
+  } else {
+    for (let i = ops.length - 1; i >= 0; i--) h += `<div class="act-item">${esc(ops[i])}</div>`;
+  }
+  if (h !== lastRight){ el.innerHTML = h; lastRight = h; }
+}
+
+// 底部确认栏：已选目标后出现，确认才真正生效
+function renderConfirmBar(){
+  const bar = document.getElementById('confirmBar'); if (!bar) return;
+  if (!pendingPick){
+    if (lastBar !== ''){ bar.style.display = 'none'; bar.innerHTML = ''; lastBar = ''; }
+    return;
+  }
+  bar.style.display = 'flex';
+  const h = `<span class="confirm-tip">已选择：${esc(pendingPick.label)}</span>` +
+    `<button class="primary" data-action="confirmAct">确认</button>` +
+    `<button data-action="cancelAct">取消</button>`;
+  if (h !== lastBar){ bar.innerHTML = h; lastBar = h; }
 }
 
 function esc(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
@@ -1274,8 +1460,9 @@ function buildLobby(r, me){
   r.players.forEach((p, i) => {
     const isMe = p.id === myId;
     const mineName = p.role ? ROLE_DEF[p.role].name : '';
-    const label = isMe ? (mineName || '未选') : (p.picked || p.role ? '已选' : '未选');
-    const color = isMe && mineName ? '#f1c40f' : '#8b93bb';
+    const mkL = r.marks && r.marks[p.id];
+    const label = isMe ? (mineName || '未选') : (p.picked || p.role ? ('已选' + (mkL ? ' · ' + mkL.text : '')) : '未选');
+    const color = (mkL && !isMe) ? mkL.color : (isMe && mineName ? '#f1c40f' : '#8b93bb');
     h += `<div class="pchip">${i+1}号 · ${esc(p.name)} · <span style="color:${color}">${label}</span></div>`;
   });
   h += `</div></div>`;
@@ -1376,18 +1563,37 @@ function buildPlaying(r, g, me){
   return h;
 }
 
+// 待确认是否命中当前按钮（按动作 + key 比对）
+function isPend(action, key){
+  return !!pendingPick && pendingPick.action === action && pendingPick.key === String(key == null ? '' : key);
+}
+// 已生效（selected）或待确认（pend）
+function selCls(saved, action, key){
+  return (isPend(action, key) ? ' pend' : '') + (saved ? ' selected' : '');
+}
 function buildStepBody(r, g, me){
   let h = '';
   if (g.step === 'night_wolves'){
-    const teamIds = (r.wolfTeam && r.wolfTeam.length) ? r.wolfTeam : aliveKillers(r).map(w => w.id);
+    const teamIds = (r.wolfActorIds && r.wolfActorIds.length) ? r.wolfActorIds : aliveKillers(r).map(w => w.id);
     const isWolf = me.alive && teamIds.includes(me.id);
     if (!isWolf) h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:20px">请闭眼…</div>`;
     else {
-      const others = teamIds.filter(id => id !== me.id).map(id => pById(r, id)).filter(Boolean);
-      h += `<div style="text-align:center;font-size:13px;color:#e07bff;margin-bottom:8px">队友：${others.length ? others.map(p => pNum(r,p.id)+'号').join('、') : '无'}</div>
-            <div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:8px">选择要击杀的玩家</div><div class="target-grid">`;
+      const isMechMe = me.role === 'mechwolf';
+      const matesAll = (r.wolfTeam || []).map(id => pById(r, id)).filter(Boolean);
+      const votes = g.wolfVotes || {};
+      if (isMechMe){
+        h += `<div class="mate-line">你以【机械狼】身份单独补刀（机械狼不与狼队互认，狼队也看不到你）</div>`;
+      } else {
+        h += `<div class="mate-line">狼队成员：${matesAll.length ? matesAll.map(p => `${pNum(r,p.id)}号 ${esc(p.name)}${p.alive ? '' : '（已出局）'}`).join('、') : '仅你一人'}
+              <span style="color:#8b93bb">（每人各选一刀，只刀一个人：票数最高者被刀；票数相同时按先选出的目标结算）</span></div>`;
+        const voteLine = Object.keys(votes).map(k => { const p = pById(r, k); return p ? `${pNum(r,k)}号→${pNum(r, votes[k])}号` : null; }).filter(Boolean);
+        if (voteLine.length) h += `<div class="mate-line" style="color:#f1c40f">当前狼队选择：${voteLine.join('，')}</div>`;
+      }
+      h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:8px">选择要击杀的玩家（选好后点下方“确认”生效）</div><div class="target-grid">`;
       r.players.filter(p => p.alive && p.id !== me.id).forEach(p => {
-        h += `<button class="tbtn ${g.wolfVotes[me.id] === p.id ? 'selected' : ''}" data-action="wolfKill" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`;
+        const voters = Object.keys(votes).filter(k => votes[k] === p.id).map(k => pNum(r, k) + '号');
+        const vt = voters.length ? `<span class="vote-tag">${voters.join('、')}选</span>` : '';
+        h += `<button class="tbtn ${selCls(votes[me.id] === p.id, 'wolfKill', p.id)}" data-action="wolfKill" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}${vt}</button>`;
       });
       h += `</div>`;
     }
@@ -1400,7 +1606,7 @@ function buildStepBody(r, g, me){
       else if (!learned){
         h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:10px">首夜：选择一名玩家学习其技能</div><div class="target-grid">`;
         r.players.filter(p => p.alive && p.id !== me.id).forEach(p => {
-          h += `<button class="tbtn" data-action="mechLearn" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`;
+          h += `<button class="tbtn ${selCls(false, 'mechLearn', p.id)}" data-action="mechLearn" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`;
         });
         h += `</div>`;
       } else {
@@ -1410,14 +1616,14 @@ function buildStepBody(r, g, me){
           else if (g.mechPoisonUsed) h += `<div style="text-align:center;color:#8b93bb;font-size:13px;padding:10px">毒药已用完</div>`;
           else {
             h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:8px">使用毒药毒杀一名玩家</div><div class="target-grid">`;
-            r.players.filter(p => p.alive && p.id !== me.id).forEach(p => { h += `<button class="tbtn" data-action="mechPoison" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
+            r.players.filter(p => p.alive && p.id !== me.id).forEach(p => { h += `<button class="tbtn ${selCls(false, 'mechPoison', p.id)}" data-action="mechPoison" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
             h += `</div>`;
           }
         } else if (learned === '守卫'){
           if (!canSkillNight) h += `<div style="text-align:center;color:#8b93bb;font-size:13px;padding:10px">下一夜起可守护玩家</div>`;
           else {
             h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:8px">选择要守护的玩家</div><div class="target-grid">`;
-            r.players.filter(p => p.alive).forEach(p => { h += `<button class="tbtn" data-action="mechGuard" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
+            r.players.filter(p => p.alive).forEach(p => { h += `<button class="tbtn ${selCls(false, 'mechGuard', p.id)}" data-action="mechGuard" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
             h += `</div>`;
           }
         } else if (learned === '通灵师'){
@@ -1427,7 +1633,7 @@ function buildStepBody(r, g, me){
             if (chk) h += `<div style="text-align:center;padding:16px"><div style="font-size:14px;color:#8b93bb;margin-bottom:10px">查验结果</div><div style="font-size:22px;font-weight:800;color:#8e7bff">${pNum(r, chk.target)}号 是 ${chk.name}</div></div>`;
             else {
               h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:8px">选择要查验的玩家</div><div class="target-grid">`;
-              r.players.filter(p => p.alive && p.id !== me.id).forEach(p => { h += `<button class="tbtn" data-action="psychicCheck" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
+              r.players.filter(p => p.alive && p.id !== me.id).forEach(p => { h += `<button class="tbtn ${selCls(false, 'psychicCheck', p.id)}" data-action="psychicCheck" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
               h += `</div>`;
             }
           }
@@ -1436,7 +1642,7 @@ function buildStepBody(r, g, me){
           if (!rd) h += `<div style="text-align:center;color:#8b93bb;font-size:13px;padding:10px">需在全部小狼出局后，才可获得破盾刀</div>`;
           else {
             h += `<div style="text-align:center;font-size:13px;color:#e74c3c;margin-bottom:8px">破盾刀：无视守卫的守护，带走一名玩家</div><div class="target-grid">`;
-            r.players.filter(p => p.alive && p.id !== me.id).forEach(p => { h += `<button class="tbtn" data-action="mechBreak" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
+            r.players.filter(p => p.alive && p.id !== me.id).forEach(p => { h += `<button class="tbtn ${selCls(false, 'mechBreak', p.id)}" data-action="mechBreak" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
             h += `</div>`;
           }
         } else if (learned === '猎人'){
@@ -1453,7 +1659,7 @@ function buildStepBody(r, g, me){
       if (chk) h += `<div style="text-align:center;padding:16px"><div style="font-size:14px;color:#8b93bb;margin-bottom:10px">查验结果</div><div style="font-size:22px;font-weight:800;color:#8e7bff">${pNum(r, chk.target)}号 是 ${chk.name}</div></div>`;
       else {
         h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:8px">选择要查验身份（具体角色）的玩家</div><div class="target-grid">`;
-        r.players.filter(p => p.alive && p.id !== me.id).forEach(p => { h += `<button class="tbtn" data-action="psychicCheck" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
+        r.players.filter(p => p.alive && p.id !== me.id).forEach(p => { h += `<button class="tbtn ${selCls(false, 'psychicCheck', p.id)}" data-action="psychicCheck" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
         h += `</div>`;
       }
     } else h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:20px">请闭眼…</div>`;
@@ -1463,7 +1669,7 @@ function buildStepBody(r, g, me){
       if (chk) h += `<div style="text-align:center;padding:16px"><div style="font-size:14px;color:#8b93bb;margin-bottom:10px">查验结果</div><div style="font-size:22px;font-weight:800;color:${chk.isWolf ? '#e74c3c' : '#27ae60'}">${pNum(r, chk.target)}号 是 ${chk.isWolf ? '狼人' : '好人'}</div></div>`;
       else {
         h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:8px">选择要查验的玩家</div><div class="target-grid">`;
-        r.players.filter(p => p.alive && p.id !== me.id).forEach(p => { h += `<button class="tbtn" data-action="seerCheck" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
+        r.players.filter(p => p.alive && p.id !== me.id).forEach(p => { h += `<button class="tbtn ${selCls(false, 'seerCheck', p.id)}" data-action="seerCheck" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
         h += `</div>`;
       }
     } else h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:20px">请闭眼…</div>`;
@@ -1478,14 +1684,14 @@ function buildStepBody(r, g, me){
           const kp = pById(r, killTarget), isSelf = killTarget === me.id;
           h += `<div style="text-align:center;margin:10px 0;font-size:15px;color:#e74c3c;font-weight:700">今晚 ${pNum(r, killTarget)}号 被狼人击杀</div>`;
           if (isSelf) h += `<div style="text-align:center;font-size:12px;color:#f39c12;margin-bottom:8px">（不能自救）</div>`;
-          else h += `<div class="btnrow"><button class="good" data-action="witchHeal">使用解药救他</button></div>`;
+          else h += `<div class="btnrow"><button class="good${isPend('witchHeal', killTarget) ? ' pend' : ''}" data-action="witchHeal" data-target="${killTarget}">使用解药救他</button></div>`;
         } else if (!g.witchHealUsed && !killTarget) h += `<div style="text-align:center;color:#8b93bb;font-size:13px;margin:10px 0">今晚是平安夜</div>`;
         if (!g.witchPoisonUsed){
           h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin:14px 0 8px">或使用毒药毒杀一名玩家</div><div class="target-grid">`;
-          r.players.filter(p => p.alive && p.id !== me.id).forEach(p => { h += `<button class="tbtn" data-action="witchPoison" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
+          r.players.filter(p => p.alive && p.id !== me.id).forEach(p => { h += `<button class="tbtn ${selCls(false, 'witchPoison', p.id)}" data-action="witchPoison" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
           h += `</div>`;
         }
-        h += `<div class="btnrow"><button data-action="witchSkip">不使用药水</button></div>`;
+        h += `<div class="btnrow"><button class="${isPend('witchSkip', '') ? 'pend' : ''}" data-action="witchSkip">不使用药水</button></div>`;
       }
     } else h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:20px">请闭眼…</div>`;
   } else if (g.step === 'night_guard'){
@@ -1493,7 +1699,7 @@ function buildStepBody(r, g, me){
       if (g.guardDone) h += `<div style="text-align:center;padding:16px;color:#8b93bb;font-size:14px">已守护…</div>`;
       else {
         h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:8px">选择要守护的玩家</div><div class="target-grid">`;
-        r.players.filter(p => p.alive).forEach(p => { h += `<button class="tbtn" data-action="guardAction" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
+        r.players.filter(p => p.alive).forEach(p => { h += `<button class="tbtn ${selCls(false, 'guardAction', p.id)}" data-action="guardAction" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
         h += `</div>`;
       }
     } else h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:20px">请闭眼…</div>`;
@@ -1503,12 +1709,12 @@ function buildStepBody(r, g, me){
     else {
       const signed = g.candidates.includes(me.id);
       h += `<div style="text-align:center;margin:10px 0"><div style="font-size:13px;color:#8b93bb;margin-bottom:12px">是否上警竞选警长？</div>
-            <button class="${signed ? 'good' : 'primary'}" data-action="signup" style="font-size:16px;padding:14px 36px">${signed ? '✓ 已上警' : '点亮按钮 · 上警'}</button></div>`;
+            <button class="${signed ? 'good' : 'primary'}${isPend('signup','') ? ' pend' : ''}" data-action="signup" style="font-size:16px;padding:14px 36px">${signed ? '✓ 已上警' : '点亮按钮 · 上警'}</button></div>`;
     }
     h += `<div style="text-align:center;font-size:12px;color:#6b7290;margin-top:10px">当前上警：${g.candidates.length ? g.candidates.map(id => pNum(r,id)+'号').join('、') : '暂无'}</div>`;
   } else if (g.step === 'sheriff_withdraw'){
     const isCand = g.candidates.includes(me.id), withdrew = g.withdrawn.includes(me.id);
-    if (isCand && !withdrew) h += `<div class="btnrow" style="margin-top:20px"><button class="danger" data-action="withdraw" style="font-size:16px;padding:14px 40px">退 水</button></div>`;
+    if (isCand && !withdrew) h += `<div class="btnrow" style="margin-top:20px"><button class="danger${isPend('withdraw','') ? ' pend' : ''}" data-action="withdraw" style="font-size:16px;padding:14px 40px">退 水</button></div>`;
     else if (withdrew) h += `<div style="text-align:center;color:#f39c12;font-size:15px;padding:16px">你已退水</div>`;
     else h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:16px">等待退水时间结束…</div>`;
   } else if (g.step === 'sheriff_vote'){
@@ -1517,33 +1723,33 @@ function buildStepBody(r, g, me){
     else {
       const remain = g.candidates.filter(id => !g.withdrawn.includes(id)), voted = g.sheriffVotes[me.id];
       h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:8px">${voted ? '你已投票' : '投出你的一票'}</div><div class="target-grid">`;
-      remain.forEach(id => { const p = pById(r, id); if(p) h += `<button class="tbtn ${voted === id ? 'selected' : ''}" data-action="sheriffVote" data-target="${id}">${pNum(r,id)}号<br>${esc(p.name)}</button>`; });
+      remain.forEach(id => { const p = pById(r, id); if(p) h += `<button class="tbtn ${selCls(voted === id, 'sheriffVote', id)}" data-action="sheriffVote" data-target="${id}">${pNum(r,id)}号<br>${esc(p.name)}</button>`; });
       h += `</div>`;
     }
   } else if (g.step === 'sheriff_result' || g.step === 'announce' || g.step === 'day_vote_result') h += `<div style="text-align:center;padding:14px;font-size:15px;color:#b9c0e6">${esc(g.announce || '')}</div>`;
   else if (g.step === 'sheriff_order'){
-    if (g.sheriff === me.id) h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:14px">请选择发言顺序</div><div class="btnrow"><button class="primary" data-action="sheriffOrder" data-mode="prev">从上个存活玩家开始（逆序）</button><button class="primary" data-action="sheriffOrder" data-mode="next">从下个存活玩家开始（顺序）</button></div>`;
+    if (g.sheriff === me.id) h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:14px">请选择发言顺序</div><div class="btnrow"><button class="primary${isPend('sheriffOrder','prev') ? ' pend' : ''}" data-action="sheriffOrder" data-mode="prev">从上个存活玩家开始（逆序）</button><button class="primary${isPend('sheriffOrder','next') ? ' pend' : ''}" data-action="sheriffOrder" data-mode="next">从下个存活玩家开始（顺序）</button></div>`;
     else h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:16px">等待警长选择发言顺序…</div>`;
   } else if (g.step === 'speech'){
     const curId = g.speakList[g.speakIdx], curP = pById(r, curId), isMe = curId === me.id;
     const kindTxt = g.speakKind === 'lastwords' ? '发表遗言' : g.speakKind === 'sheriff' ? '警上发言' : '发言';
     h += `<div style="text-align:center;padding:14px"><div style="font-size:20px;font-weight:800;color:#f1c40f;margin-bottom:6px">${curP ? pNum(r, curId) + ' 号 · ' + esc(curP.name) : ''}</div><div style="font-size:14px;color:#8b93bb">正在${kindTxt}</div>`;
-    if (isMe) h += `<div class="btnrow" style="margin-top:20px"><button class="primary" data-action="endSpeech" style="font-size:16px;padding:14px 40px">结束发言</button></div>`;
+    if (isMe) h += `<div class="btnrow" style="margin-top:20px"><button class="primary${isPend('endSpeech','') ? ' pend' : ''}" data-action="endSpeech" style="font-size:16px;padding:14px 40px">结束发言</button></div>`;
     h += `</div><div style="text-align:center;font-size:12px;color:#6b7290;margin-top:8px">第 ${g.speakIdx + 1} / ${g.speakList.length} 位</div>`;
   } else if (g.step === 'day_vote'){
     if (!me.alive) h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:16px">你已出局，无法投票</div>`;
     else {
       const voted = g.dayVotes[me.id];
       h += `<div style="text-align:center;font-size:13px;color:#8b93bb;margin-bottom:8px">${voted ? '你已投票' : '投票放逐一名玩家'}${me.isSheriff ? '（警长 1.5 票）' : ''}</div><div class="target-grid">`;
-      r.players.filter(p => p.alive && p.id !== me.id).forEach(p => { h += `<button class="tbtn ${voted === p.id ? 'selected' : ''}" data-action="dayVote" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
+      r.players.filter(p => p.alive && p.id !== me.id).forEach(p => { h += `<button class="tbtn ${selCls(voted === p.id, 'dayVote', p.id)}" data-action="dayVote" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
       h += `</div>`;
     }
   } else if (g.step === 'gun_shoot'){
     if (g.gunId === me.id){
       const nm = g.gunKind === 'wolfking' ? '狼王' : '猎人';
       h += `<div style="text-align:center;font-size:13px;color:#e74c3c;margin-bottom:10px">你是【${nm}】，已出局，可以开枪带走一名玩家（15 秒内）</div><div class="target-grid">`;
-      r.players.filter(p => p.alive).forEach(p => { h += `<button class="tbtn ${g.gunTarget === p.id ? 'selected' : ''}" data-action="gunShoot" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
-      h += `</div><div class="btnrow"><button data-action="gunShoot" data-target="">放弃开枪</button></div>`;
+      r.players.filter(p => p.alive).forEach(p => { h += `<button class="tbtn ${selCls(g.gunTarget === p.id, 'gunShoot', p.id)}" data-action="gunShoot" data-target="${p.id}">${pNum(r,p.id)}号<br>${esc(p.name)}</button>`; });
+      h += `</div><div class="btnrow"><button class="${isPend('gunShoot','none') ? 'pend' : ''}" data-action="gunShoot" data-target="">放弃开枪</button></div>`;
     } else h += `<div style="text-align:center;color:#6b7290;font-size:14px;padding:16px">等待 ${g.gunId ? pNum(r, g.gunId) + ' 号' : ''} 开枪…</div>`;
   }
   return h;
@@ -1594,30 +1800,48 @@ document.addEventListener('click', e => {
   if (!el) return;
   const action = el.dataset.action;
 
+  // 开始游戏后的所有操作：先选中目标，再点“确认”才真正生效
+  if (NEED_CONFIRM_LABEL[action]){
+    const ds = el.dataset;
+    const curR = isHost ? room : localRoom;
+    const curG = curR && curR.game;
+    if (!curR || curR.stage !== 'playing' || !curG || curG.winner) return;
+    let payload = {}, key = '', label = '';
+    switch (action){
+      case 'witchHeal':   payload = { heal:true, poison:null, healTarget: ds.target }; key = ds.target || ''; break;
+      case 'witchPoison': payload = { heal:false, poison: ds.target }; key = ds.target || ''; break;
+      case 'witchSkip':   payload = { heal:false, poison:null }; key = ''; break;
+      case 'sheriffOrder':payload = { mode: ds.mode }; key = ds.mode || ''; break;
+      case 'signup':      payload = { value:true }; key = ''; break;
+      case 'mechSkip': case 'withdraw': case 'endSpeech': payload = {}; key = ''; break;
+      case 'gunShoot':    key = ds.target || 'none'; payload = { target: ds.target || null }; break;
+      case 'wolfKill': case 'seerCheck': case 'psychicCheck': case 'mechLearn':
+      case 'mechPoison': case 'mechGuard': case 'mechBreak': case 'guardAction':
+      case 'sheriffVote': case 'dayVote':
+        payload = { target: ds.target }; key = ds.target || ''; break;
+      default: break;
+    }
+    const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+    label = `${NEED_CONFIRM_LABEL[action]}：${txt || (key || '')}`;
+    if (action === 'witchHeal' && ds.target){ const tp = pById(curR, ds.target); if (tp) label = `使用解药救 ${pNum(curR, ds.target)}号 ${tp.name}`; }
+    pendingPick = { action, key: String(key == null ? '' : key), payload, label, seq: curG.stepSeq };
+    renderGame();
+    return;
+  }
+
   switch (action){
+    case 'confirmAct': {
+      const pk = pendingPick; if (!pk) break;
+      pendingPick = null; lastCenter = '';
+      sendAction(pk.action, pk.payload);
+      renderGame();
+      break;
+    }
+    case 'cancelAct': { pendingPick = null; renderGame(); break; }
     case 'pickRole':     sendAction('pickRole', { role: el.dataset.role }); break;
     case 'startGame':    sendAction('startGame'); break;
     case 'backLobby':    sendAction('backLobby'); break;
-    case 'wolfKill':     sendAction('wolfKill', { target: el.dataset.target }); break;
-    case 'seerCheck':    sendAction('seerCheck', { target: el.dataset.target }); break;
-    case 'psychicCheck': sendAction('psychicCheck', { target: el.dataset.target }); break;
-    case 'mechLearn':    sendAction('mechLearn', { target: el.dataset.target }); break;
-    case 'mechPoison':   sendAction('mechPoison', { target: el.dataset.target }); break;
-    case 'mechGuard':    sendAction('mechGuard', { target: el.dataset.target }); break;
-    case 'mechBreak':    sendAction('mechBreak', { target: el.dataset.target }); break;
-    case 'mechSkip':     sendAction('mechSkip'); break;
-    case 'guardAction':  sendAction('guardAction', { target: el.dataset.target }); break;
-    case 'witchSkip':    sendAction('witchAction', { heal:false, poison:null }); break;
-    case 'witchHeal':    sendAction('witchAction', { heal:true, poison:null }); break;
-    case 'witchPoison':  sendAction('witchAction', { heal:false, poison: el.dataset.target }); break;
-    case 'signup':       sendAction('signup', { value:true }); break;
-    case 'withdraw':     sendAction('withdraw'); break;
-    case 'sheriffVote':  sendAction('sheriffVote', { target: el.dataset.target }); break;
-    case 'sheriffOrder': sendAction('sheriffOrder', { mode: el.dataset.mode }); break;
-    case 'endSpeech':    sendAction('endSpeech'); break;
-    case 'dayVote':      sendAction('dayVote', { target: el.dataset.target }); break;
-    case 'gunShoot':     sendAction('gunShoot', { target: el.dataset.target || null }); break;
-    
+
     case 'moveUp': {
       if (!isHost) break;
       const idx = Number(el.dataset.idx);
